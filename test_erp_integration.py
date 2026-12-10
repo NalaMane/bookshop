@@ -23,7 +23,7 @@ from products.models import Product
 
 HOBBIT = "9780547928227"
 DUNE = "9780441172719"
-DEFAULT_CUSTOMER = "93cada62-c115-47f9-8a06-b56497a60e11"
+ANNA_CUSTOMER_ID = "490eb839-bf41-47b6-9e03-bbdfde5d9301"
 
 
 class FakeResponse:
@@ -48,7 +48,7 @@ class FakeERP:
             {"ID": "uuid-hobbit", "productID": HOBBIT, "name": "The Hobbit", "price": 14.99, "currency": "EUR", "stock": 5},
             {"ID": "uuid-dune", "productID": DUNE, "name": "Dune", "price": 10.50, "currency": "EUR", "stock": 0},
         ]
-        self.customers = [{"customerID": "uuid-anna", "name": "Anna", "email": "anna@example.com"}]
+        self.customers = [{"customerID": ANNA_CUSTOMER_ID, "name": "Anna", "email": "anna@example.com"}]
         self.orders = []
         self.down = False          # True -> connection error on every call
         self.calls = []            # (method, function)
@@ -65,11 +65,30 @@ class FakeERP:
             return FakeResponse(200, [dict(p) for p in self.products])
         if function == "customers()":
             return FakeResponse(200, list(self.customers))
+        if function == "Customers" and method == "POST":
+            customer = {**json, "customerID": json["ID"]}
+            self.customers.append(customer)
+            return FakeResponse(201, customer)
+        if function.startswith("Customers(") and method == "PATCH":
+            customer_id = function.removeprefix("Customers(").removesuffix(")")
+            customer = next(c for c in self.customers if c["customerID"] == customer_id)
+            customer.update(json)
+            return FakeResponse(200, customer)
         if function == "Orders":
             if method == "POST":
                 return self._create_order(json)
             filter_expression = parse_qs(parsed_url.query)["$filter"][0]
             return FakeResponse(200, {"value": [o for o in self.orders if o["ID"] in filter_expression]})
+        if method == "POST" and "/SimpleERPService." in parsed_url.path:
+            order_id = parsed_url.path.split("Orders(", 1)[1].split(")", 1)[0]
+            order = next(o for o in self.orders if o["ID"] == order_id)
+            order["orderStatus_code"] = {
+                "pickOrder": "PICKED",
+                "shipOrder": "SHIPPED",
+                "completeOrder": "COMPLETED",
+                "cancelOrder": "CANCELED",
+            }[function.split(".")[-1]]
+            return FakeResponse(200, order)
         return FakeResponse(404, {"error": {"code": "404", "message": "not found"}})
 
     def _create_order(self, order):
@@ -103,7 +122,6 @@ class FakeERP:
     ERP_PASSWORD="service-user",
     ERP_RETRIES=3,
     ERP_RETRY_DELAY=0,
-    ERP_DEFAULT_CUSTOMER_ID=DEFAULT_CUSTOMER,
 )
 class FakeERPTestCase(TestCase):
     def setUp(self):
@@ -119,6 +137,7 @@ class FakeERPTestCase(TestCase):
 
         self.user = User.objects.create_user("anna", email="anna@example.com", password="test-pass-123")
         self.user.profile.address = "Main Street 1, 52062 Aachen"
+        self.user.profile.country = "DE"
         self.user.profile.save()
         self.client.force_login(self.user)
 
@@ -179,14 +198,21 @@ class ProcessBCheckoutTests(FakeERPTestCase):
     def test_customer_is_found_by_email(self):
         self.put_in_cart(self.hobbit)
         self.client.post(reverse("orders:checkout"))
-        self.assertEqual(self.erp.orders[0]["customer_ID"], "uuid-anna")
+        self.assertEqual(self.erp.orders[0]["customer_ID"], ANNA_CUSTOMER_ID)
 
-    def test_unknown_email_uses_default_customer(self):
+    def test_unknown_email_creates_customer_and_reuses_it_on_next_order(self):
         self.user.email = "nobody@example.com"
         self.user.save()
         self.put_in_cart(self.hobbit)
         self.client.post(reverse("orders:checkout"))
-        self.assertEqual(self.erp.orders[0]["customer_ID"], DEFAULT_CUSTOMER)
+        self.put_in_cart(self.hobbit)
+        self.client.post(reverse("orders:checkout"))
+
+        self.assertEqual(self.erp.call_count("Customers"), 1)
+        self.assertEqual(self.erp.customers[-1]["email"], "nobody@example.com")
+        self.assertEqual(len(self.erp.orders), 2)
+        for order in self.erp.orders:
+            self.assertEqual(order["customer_ID"], self.erp.customers[-1]["customerID"])
 
     def test_not_enough_stock_keeps_cart_and_saves_no_order(self):
         self.put_in_cart(self.hobbit, times=3)
@@ -246,3 +272,27 @@ class ProcessBCheckoutTests(FakeERPTestCase):
         self.assertContains(self.client.get(url), ">Pending<")
         self.erp.orders[0]["orderStatus_code"] = "SHIPPED"
         self.assertContains(self.client.get(url), ">Shipped<")
+
+    def test_admin_lists_live_status_and_sends_fulfillment_actions_to_erp(self):
+        self.put_in_cart(self.hobbit)
+        self.client.post(reverse("orders:checkout"))
+        order = Order.objects.get(customer=self.user)
+        staff = User.objects.create_superuser("staff", "staff@example.com", "admin-password")
+        self.client.force_login(staff)
+        list_url = reverse("admin:orders_order_changelist")
+        change_url = reverse("admin:orders_order_change", args=[order.pk])
+
+        self.assertContains(self.client.get(list_url), ">Pending<")
+        self.assertContains(self.client.get(change_url), "Pick order")
+        early_complete = reverse("admin:orders_order_erp_action", args=[order.pk, "completeOrder"])
+        self.assertContains(self.client.post(early_complete, follow=True), "unavailable for the current ERP status")
+        self.assertEqual(self.erp.orders[0]["orderStatus_code"], "NEW")
+
+        for action, status in (("pickOrder", "Picked"), ("shipOrder", "Shipped"), ("completeOrder", "Completed")):
+            action_url = reverse("admin:orders_order_erp_action", args=[order.pk, action])
+            self.assertEqual(self.client.get(action_url).status_code, 405)
+            self.assertRedirects(self.client.post(action_url), change_url)
+            self.assertContains(self.client.get(list_url), f">{status}<")
+
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse("accounts:history")), ">Completed<")

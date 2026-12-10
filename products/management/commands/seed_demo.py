@@ -38,6 +38,7 @@ class Command(BaseCommand):
             customer.set_password(PASSWORD)
             customer.save()
             customer.profile.address = "Bayernallee 11\n52066 Aachen"
+            customer.profile.country = "DE"
             customer.profile.save()
 
         if not customer.orders.exists():

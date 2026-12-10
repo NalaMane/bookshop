@@ -143,16 +143,24 @@ def checkout(request):
         messages.warning(request, "Your cart is empty.")
         return redirect("orders:cart")
 
-    if request.method == "POST":
-        shipping_address = request.user.profile.address.strip()
-        if not shipping_address:
-            messages.error(request, "Please add a shipping address to your profile before ordering.")
-            return redirect("accounts:profile")
+    profile = request.user.profile
+    address_fields = {
+        "street": profile.street,
+        "house number": profile.house_number,
+        "postal code": profile.postal_code,
+        "city": profile.city,
+        "country": profile.country,
+    }
+    missing = [label for label, value in address_fields.items() if not value.strip()]
+    if missing:
+        messages.error(request, f"Please complete your shipping address before ordering. Missing: {', '.join(missing)}.")
+        return redirect("accounts:profile")
 
+    if request.method == "POST":
         try:
-            erp_customer = erp_customer_for(request.user)
+            erp_customer_id = erp_customer_for(request.user)
             erp_order = erp.create_order(
-                erp_customer.id,
+                erp_customer_id,
                 [(item["product"].erp_id, item["quantity"]) for item in items],
             )
         except erp.InsufficientStock as error:
@@ -171,7 +179,7 @@ def checkout(request):
         with transaction.atomic():
             order = Order.objects.create(
                 customer=request.user,
-                shipping_address=shipping_address,
+                shipping_address=profile.address,
                 erp_order_id=erp_order.number,
                 erp_order_uuid=erp_order.uuid,
             )

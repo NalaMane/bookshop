@@ -12,6 +12,12 @@ ERP_STATUS_LABELS = {
     "CANCELED": "Canceled",
 }
 
+ERP_STATUS_ACTIONS = {
+    "NEW": {"pickOrder": "Pick order", "cancelOrder": "Cancel order"},
+    "PICKED": {"shipOrder": "Ship order"},
+    "SHIPPED": {"completeOrder": "Complete order"},
+}
+
 
 def add_live_order_status(orders):
     """Set each customer-visible status using the exact ERP order UUID."""
@@ -24,8 +30,8 @@ def add_live_order_status(orders):
             logger.warning("ERP order status unavailable: %s", error)
 
     for order in orders:
+        order.erp_status_code = statuses.get(str(order.erp_order_uuid))
         if order.erp_order_uuid or order.erp_order_id is not None:
-            code = statuses.get(str(order.erp_order_uuid))
-            order.display_status = ERP_STATUS_LABELS.get(code, "Status unavailable")
+            order.display_status = ERP_STATUS_LABELS.get(order.erp_status_code, "Status unavailable")
         else:
             order.display_status = order.get_status_display()

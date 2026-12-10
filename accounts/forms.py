@@ -8,8 +8,6 @@ from .models import Profile
 
 
 NAME_PATTERN = re.compile(r"^[^\W\d_]+([ '\-][^\W\d_]+)*$")  # letters (incl. ä, ë, ç), space, - and '
-# Street name (starts with a letter) + house number, e.g. "Bayernallee 11", "Erste Str. 9a", "Am Markt 3-5"
-STREET_PATTERN = re.compile(r"^[^\W\d_][\w .'\-]*?\s+\d{1,4}\s?[a-zA-Z]?(\s?[-/]\s?\d{1,4}\s?[a-zA-Z]?)?$")
 POSTAL_CODE_PATTERN = re.compile(r"^\d{5}$")  # German postal code: exactly 5 digits
 # City: letters, spaces, - . ( ) e.g. "Aachen", "Frankfurt am Main", "Halle (Saale)"
 CITY_PATTERN = re.compile(r"^[^\W\d_][^\W\d_ .\-()]*([ .\-]+\(?[^\W\d_]+\)?)*\.?$")
@@ -24,15 +22,8 @@ def validate_name(value):
 
 def validate_street(value):
     value = " ".join(value.split())
-    if not STREET_PATTERN.match(value):
-        raise forms.ValidationError("Please enter the street name and house number, e.g. Bayernallee 11.")
-    return value
-
-
-def validate_postal_code(value):
-    value = value.strip()
-    if not POSTAL_CODE_PATTERN.match(value) or value == "00000":
-        raise forms.ValidationError("Please enter a valid 5-digit postal code, e.g. 52066.")
+    if not any(char.isalpha() for char in value):
+        raise forms.ValidationError("Please enter the street name.")
     return value
 
 
@@ -44,13 +35,24 @@ def validate_city(value):
 
 
 class AddressFieldsMixin:
-    """Street, postal code and city are checked separately."""
+    """Validate shared registration and profile address fields."""
 
     def clean_street(self):
         return validate_street(self.cleaned_data["street"])
 
-    def clean_postal_code(self):
-        return validate_postal_code(self.cleaned_data["postal_code"])
+    def clean_country(self):
+        country = self.cleaned_data["country"].upper()
+        if not re.fullmatch(r"[A-Z]{2}", country):
+            raise forms.ValidationError("Enter a two-letter country code, e.g. DE for Germany.")
+        return country
+
+    def clean(self):
+        cleaned_data = super().clean()
+        postal_code = cleaned_data.get("postal_code")
+        if postal_code and cleaned_data.get("country") == "DE":
+            if not POSTAL_CODE_PATTERN.fullmatch(postal_code) or postal_code == "00000":
+                self.add_error("postal_code", "Please enter a valid 5-digit German postal code, e.g. 52066.")
+        return cleaned_data
 
     def clean_city(self):
         return validate_city(self.cleaned_data["city"])
@@ -92,12 +94,14 @@ class RegisterForm(BootstrapFormMixin, NameFieldsMixin, UniqueEmailMixin, Addres
     first_name = forms.CharField(max_length=150)
     last_name = forms.CharField(max_length=150)
     email = forms.EmailField()
-    street = forms.CharField(label="Street and house number", max_length=200)
-    postal_code = forms.CharField(label="Postal code", max_length=5)
+    street = forms.CharField(max_length=200)
+    house_number = forms.CharField(label="House number", max_length=10)
+    postal_code = forms.CharField(label="Postal code", max_length=10)
     city = forms.CharField(max_length=100)
+    country = forms.CharField(max_length=2, help_text="Two-letter country code, e.g. DE for Germany.")
 
     field_order = ["username", "first_name", "last_name", "email",
-                   "street", "postal_code", "city", "password1", "password2"]
+                   "street", "house_number", "postal_code", "city", "country", "password1", "password2"]
 
     class Meta:
         model = User
@@ -107,9 +111,8 @@ class RegisterForm(BootstrapFormMixin, NameFieldsMixin, UniqueEmailMixin, Addres
         user = super().save(commit=commit)
         if commit:
             profile = user.profile
-            profile.street = self.cleaned_data["street"]
-            profile.postal_code = self.cleaned_data["postal_code"]
-            profile.city = self.cleaned_data["city"]
+            for field in AddressForm.Meta.fields:
+                setattr(profile, field, self.cleaned_data[field])
             profile.save()
         return user
 
@@ -126,11 +129,12 @@ class UserUpdateForm(BootstrapFormMixin, NameFieldsMixin, UniqueEmailMixin, form
 
 
 class AddressForm(BootstrapFormMixin, AddressFieldsMixin, forms.ModelForm):
-    """Street, postal code and city on the profile page (all required)."""
+    """Edit the customer's shipping address."""
 
     class Meta:
         model = Profile
-        fields = ["street", "postal_code", "city"]
+        fields = ["street", "house_number", "postal_code", "city", "country"]
+        help_texts = {"country": "Two-letter country code, e.g. DE for Germany."}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

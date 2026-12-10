@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from urllib.parse import quote, urlencode
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import requests
 from django.conf import settings
@@ -186,15 +186,60 @@ def get_customers():
 
 
 def find_customer(email):
-    """ERP customer UUID for this email (case-insensitive), or None.
-    The ERP API can't create customers – fall back to settings.ERP_DEFAULT_CUSTOMER_ID."""
+    """ERP customer UUID for this email (case-insensitive), or None."""
+    customer = find_customer_record(email)
+    return customer["customerID"] if customer else None
+
+
+def find_customer_record(email):
+    """Return the ERP customer data matched by email."""
     email = (email or "").strip().lower()
     if not email:
         return None
     for customer in get_customers():
         if (customer.get("email") or "").strip().lower() == email:
-            return customer["customerID"]
+            return customer
     return None
+
+
+def create_customer(email, name, address):
+    """Create an ERP customer and return its UUID, including after a lost response."""
+    if len(email) > 100:
+        raise ERPBusinessError("The ERP accepts email addresses up to 100 characters. Update your profile to order.")
+
+    # Concurrent requests for this email and retries share the same primary key.
+    customer_id = str(uuid5(NAMESPACE_URL, f"urn:bookshop:erp-customer:{email}"))
+    payload = {
+        "ID": customer_id,
+        "email": email,
+        "name": name[:100],
+        **address,
+    }
+    try:
+        customer = _call("POST", "Customers", payload, base_url=_odata_url())
+    except (ERPUnavailable, ERPBusinessError):
+        existing_id = find_customer(email)
+        if existing_id:
+            return existing_id
+        raise
+    if isinstance(customer, dict) and customer.get("ID") == customer_id:
+        return customer_id
+    existing_id = find_customer(email)
+    if existing_id:
+        return existing_id
+    raise ERPUnavailable("The ERP did not return a customer confirmation.")
+
+
+def update_customer_address(customer, address):
+    """Keep a matched ERP customer's address in sync when it changes."""
+    current = {**customer, "country_code": customer.get("country_code", customer.get("country"))}
+    changes = {field: value for field, value in address.items() if current.get(field) != value}
+    if changes:
+        try:
+            customer_id = UUID(customer["customerID"])
+        except (ValueError, KeyError) as error:
+            raise ERPUnavailable("The ERP did not return a valid customer reference.") from error
+        _call("PATCH", f"Customers({customer_id})", changes, base_url=_odata_url())
 
 
 # --------------------------------------------------------------------------- orders
@@ -257,10 +302,15 @@ def get_order_statuses(order_uuids):
     return statuses
 
 
+def apply_order_action(order_uuid, action):
+    """Run a Mini-ERP fulfillment action for the exact order."""
+    _send("POST", f"Orders({order_uuid})/SimpleERPService.{action}", {}, base_url=_odata_url())
+
+
 def create_order(customer_id, items, currency="EUR"):
     """Create a purchase order in the ERP and return its number and UUID.
 
-    customer_id: ERP customer UUID (see find_customer / settings.ERP_DEFAULT_CUSTOMER_ID)
+    customer_id: ERP customer UUID (see find_customer and create_customer)
     items:       [(isbn, quantity), …]
 
     ISBNs are mapped to the ERP's internal product UUIDs and prices are taken

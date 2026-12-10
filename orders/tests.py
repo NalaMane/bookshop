@@ -1,5 +1,4 @@
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
 
@@ -21,6 +20,7 @@ class OrderTests(TestCase):
         self.book = Product.objects.create(name="Dune", price="10.00", stock=10)
         self.user = User.objects.create_user("anna", password="test-password")
         self.user.profile.address = "Main Street 1, 52062 Aachen"
+        self.user.profile.country = "DE"
         self.user.profile.save()
         def set_local_stock_as_live(products):
             for product in products:
@@ -40,7 +40,7 @@ class OrderTests(TestCase):
         self.addCleanup(self.live_cart_stock.stop)
         self.addCleanup(self.live_view_stock.stop)
         self.erp_customer = mock.patch.object(
-            views, "erp_customer_for", return_value=SimpleNamespace(id="erp-customer")
+            views, "erp_customer_for", return_value="erp-customer"
         )
         self.erp_order = erp.ERPOrder(42, uuid4())
         self.create_erp_order = mock.patch.object(erp, "create_order", return_value=self.erp_order)
@@ -318,6 +318,21 @@ class OrderTests(TestCase):
 
         self.assertRedirects(response, reverse("accounts:profile"))
         self.assertFalse(Order.objects.filter(customer=self.user).exists())
+
+    def test_checkout_redirects_to_profile_when_house_number_or_country_is_missing(self):
+        self.user.profile.house_number = ""
+        self.user.profile.country = ""
+        self.user.profile.save()
+        self.client.force_login(self.user)
+        self.client.post(reverse("orders:cart_add", args=[self.book.pk]))
+
+        with mock.patch.object(erp, "create_order") as create_order:
+            response = self.client.post(reverse("orders:checkout"), follow=True)
+
+        self.assertRedirects(response, reverse("accounts:profile"))
+        self.assertContains(response, "Missing: house number, country")
+        self.assertEqual(self.client.session[CART_SESSION_KEY], {str(self.book.pk): 1})
+        create_order.assert_not_called()
 
     def test_empty_cart_cannot_be_checked_out(self):
         self.client.force_login(self.user)
