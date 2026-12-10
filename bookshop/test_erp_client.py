@@ -4,6 +4,7 @@ Run: python manage.py test bookshop
 """
 from decimal import Decimal
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import requests
@@ -84,6 +85,19 @@ class ERPClientTests(SimpleTestCase):
         self.assertIsNone(erp.find_customer(""))
 
     # --- orders
+    def test_order_status_filter_uses_odata_equality_for_each_uuid(self):
+        second_uuid = UUID("e0893e67-ddf9-4abd-a3b6-c0b575cd9e41")
+        self.request.return_value = response(json={"value": [
+            {"ID": str(ORDER_UUID), "orderStatus_code": "COMPLETED"},
+        ]})
+
+        self.assertEqual(
+            erp.get_order_statuses({ORDER_UUID, second_uuid}),
+            {str(ORDER_UUID): "COMPLETED"},
+        )
+        query = parse_qs(urlsplit(self.request.call_args.args[1]).query)
+        self.assertEqual(query["$filter"], [f"ID eq {ORDER_UUID} or ID eq {second_uuid}"])
+
     @mock.patch.object(erp, "uuid4", return_value=ORDER_UUID)
     def test_create_order(self, _uuid4):
         new_order = {"ID": str(ORDER_UUID), "orderID": 6}

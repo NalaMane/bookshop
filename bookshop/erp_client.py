@@ -244,9 +244,9 @@ def get_order_statuses(order_uuids):
     ids = sorted(str(order_uuid) for order_uuid in order_uuids)
     statuses = {}
     # Keep the filter small enough for a GET even for a long purchase history.
-    for offset in range(0, len(ids), 50):
-        batch = ", ".join(ids[offset:offset + 50])
-        orders = _read_orders(f"ID in ({batch})", "ID,orderStatus_code")
+    for offset in range(0, len(ids), 40):
+        order_filter = " or ".join(f"ID eq {order_uuid}" for order_uuid in ids[offset:offset + 40])
+        orders = _read_orders(order_filter, "ID,orderStatus_code")
         for order in orders:
             if (
                 isinstance(order, dict)
