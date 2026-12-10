@@ -1,6 +1,7 @@
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
+from uuid import uuid4
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -41,11 +42,17 @@ class OrderTests(TestCase):
         self.erp_customer = mock.patch.object(
             views, "erp_customer_for", return_value=SimpleNamespace(id="erp-customer")
         )
-        self.create_erp_order = mock.patch.object(erp, "create_order", return_value=42)
+        self.erp_order = erp.ERPOrder(42, uuid4())
+        self.create_erp_order = mock.patch.object(erp, "create_order", return_value=self.erp_order)
         self.erp_customer.start()
         self.create_erp_order.start()
         self.addCleanup(self.erp_customer.stop)
         self.addCleanup(self.create_erp_order.stop)
+        status_lookup = mock.patch.object(
+            erp, "get_order_statuses", return_value={str(self.erp_order.uuid): "NEW"}
+        )
+        self.get_order_statuses = status_lookup.start()
+        self.addCleanup(status_lookup.stop)
 
     def test_checkout_creates_order_with_correct_total(self):
         self.client.login(username="anna", password="test-password")
@@ -61,6 +68,7 @@ class OrderTests(TestCase):
         self.book.refresh_from_db()
         self.assertEqual(self.book.stock, 10)
         self.assertEqual(order.erp_order_id, 42)
+        self.assertEqual(order.erp_order_uuid, self.erp_order.uuid)
         self.assertRedirects(response, reverse("orders:detail", args=[order.pk]))
 
     def test_checkout_allows_reused_erp_order_id_after_erp_restart(self):
@@ -77,6 +85,34 @@ class OrderTests(TestCase):
         new_order = Order.objects.exclude(pk=existing.pk).get(customer=self.user)
         self.assertEqual(new_order.erp_order_id, 42)
         self.assertRedirects(response, reverse("orders:detail", args=[new_order.pk]))
+
+    def test_purchase_history_reads_current_status_by_uuid(self):
+        order = Order.objects.create(
+            customer=self.user, erp_order_id=42, erp_order_uuid=self.erp_order.uuid
+        )
+        Order.objects.create(customer=self.user, erp_order_id=42)
+        self.get_order_statuses.return_value = {str(self.erp_order.uuid): "PICKED"}
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse("accounts:history"))
+
+        self.get_order_statuses.assert_called_once_with({self.erp_order.uuid})
+        self.assertContains(response, ">Picked<", count=1)
+        self.assertContains(response, ">Status unavailable<", count=1)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.PENDING)
+
+    def test_order_detail_displays_latest_status_and_handles_erp_failure(self):
+        order = Order.objects.create(
+            customer=self.user, erp_order_id=42, erp_order_uuid=self.erp_order.uuid
+        )
+        self.get_order_statuses.return_value = {str(self.erp_order.uuid): "CANCELED"}
+        self.client.force_login(self.user)
+        url = reverse("orders:detail", args=[order.pk])
+
+        self.assertContains(self.client.get(url), ">Canceled<")
+        self.get_order_statuses.side_effect = erp.ERPUnavailable("ERP offline")
+        self.assertContains(self.client.get(url), ">Status unavailable<")
 
     def test_out_of_stock_product_cannot_be_added(self):
         self.book.stock = 0

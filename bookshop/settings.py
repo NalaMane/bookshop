@@ -159,6 +159,7 @@ ERP_EXCHANGE_DIR = BASE_DIR / "erp_exchange"
 # Lab 3 – RPC connection to the Mini-ERP (SAP CAP, `cds watch`). Used only by bookshop/erp_client.py.
 # Defaults = the course's local dev ERP; override in .env if yours is different.
 ERP_API_URL = os.getenv("ERP_API_URL", "http://localhost:4004/rest/api")
+ERP_ODATA_URL = os.getenv("ERP_ODATA_URL")  # defaults to the OData service on the same server
 ERP_USER = os.getenv("ERP_USER", "service-user")  # technical user, role "system-integration"
 ERP_PASSWORD = os.getenv("ERP_PASSWORD", "service-user")
 ERP_TIMEOUT = float(os.getenv("ERP_TIMEOUT", "5"))  # seconds per call, so a page never hangs

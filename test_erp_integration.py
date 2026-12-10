@@ -9,6 +9,7 @@ Run from the folder with manage.py:
 """
 from decimal import Decimal
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from django.contrib.auth.models import User
@@ -40,7 +41,7 @@ class FakeResponse:
 
 
 class FakeERP:
-    """Very small in-memory ERP: products, customers, orders, createOrder."""
+    """Very small in-memory ERP: products, customers, and OData orders."""
 
     def __init__(self):
         self.products = [
@@ -53,7 +54,8 @@ class FakeERP:
         self.calls = []            # (method, function)
 
     def request(self, method, url, json=None, auth=None, timeout=None):
-        function = url.rsplit("/", 1)[-1]
+        parsed_url = urlsplit(url)
+        function = parsed_url.path.rsplit("/", 1)[-1]
         self.calls.append((method, function))
         if self.down:
             raise requests.ConnectionError("fake ERP is down")
@@ -63,31 +65,32 @@ class FakeERP:
             return FakeResponse(200, [dict(p) for p in self.products])
         if function == "customers()":
             return FakeResponse(200, list(self.customers))
-        if function == "orders()":
-            return FakeResponse(200, list(self.orders))
-        if function == "createOrder":
-            return self._create_order(json["order"])
+        if function == "Orders":
+            if method == "POST":
+                return self._create_order(json)
+            filter_expression = parse_qs(parsed_url.query)["$filter"][0]
+            return FakeResponse(200, {"value": [o for o in self.orders if o["ID"] in filter_expression]})
         return FakeResponse(404, {"error": {"code": "404", "message": "not found"}})
 
     def _create_order(self, order):
         by_id = {p["ID"]: p for p in self.products}
         for item in order["items"]:
-            product = by_id[item["product"]]
+            product = by_id[item["product_ID"]]
             if item["quantity"] > product["stock"]:
                 return FakeResponse(
                     409, {"error": {"code": "409", "message": f"{item['quantity']} exceeds stock for product {product['name']}"}}
                 )
         for item in order["items"]:
-            by_id[item["product"]]["stock"] -= item["quantity"]
-        self.orders.append(
-            {
-                "orderID": len(self.orders) + 1,
-                "customer": order["customer"],
-                "orderAmount": order["orderAmount"],
-                "orderStatus": "NEW",
-            }
-        )
-        return FakeResponse(204)  # empty answer, like the real ERP
+            by_id[item["product_ID"]]["stock"] -= item["quantity"]
+        created_order = {
+            "ID": order["ID"],
+            "orderID": len(self.orders) + 1,
+            "customer_ID": order["customer_ID"],
+            "orderAmount": order["orderAmount"],
+            "orderStatus_code": "NEW",
+        }
+        self.orders.append(created_order)
+        return FakeResponse(201, created_order)
 
     def call_count(self, function):
         return sum(1 for _, f in self.calls if f == function)
@@ -95,6 +98,7 @@ class FakeERP:
 
 @override_settings(
     ERP_API_URL="http://fake-erp/rest/api",
+    ERP_ODATA_URL="http://fake-erp/odata/v4/simple-erp",
     ERP_USER="service-user",
     ERP_PASSWORD="service-user",
     ERP_RETRIES=3,
@@ -165,7 +169,8 @@ class ProcessBCheckoutTests(FakeERPTestCase):
 
         order = Order.objects.get(customer=self.user)
         self.assertRedirects(response, reverse("orders:detail", args=[order.pk]))
-        self.assertEqual(order.erp_order_id, 1)  # ID read back from orders()
+        self.assertEqual(order.erp_order_id, 1)
+        self.assertEqual(str(order.erp_order_uuid), self.erp.orders[0]["ID"])
         self.assertEqual(order.total_price, Decimal("29.98"))
         self.assertEqual(len(self.erp.orders), 1)
         self.assertEqual(self.erp.products[0]["stock"], 3)  # the ERP reduced the stock itself
@@ -174,14 +179,14 @@ class ProcessBCheckoutTests(FakeERPTestCase):
     def test_customer_is_found_by_email(self):
         self.put_in_cart(self.hobbit)
         self.client.post(reverse("orders:checkout"))
-        self.assertEqual(self.erp.orders[0]["customer"], "uuid-anna")
+        self.assertEqual(self.erp.orders[0]["customer_ID"], "uuid-anna")
 
     def test_unknown_email_uses_default_customer(self):
         self.user.email = "nobody@example.com"
         self.user.save()
         self.put_in_cart(self.hobbit)
         self.client.post(reverse("orders:checkout"))
-        self.assertEqual(self.erp.orders[0]["customer"], DEFAULT_CUSTOMER)
+        self.assertEqual(self.erp.orders[0]["customer_ID"], DEFAULT_CUSTOMER)
 
     def test_not_enough_stock_keeps_cart_and_saves_no_order(self):
         self.put_in_cart(self.hobbit, times=3)
@@ -215,14 +220,14 @@ class ProcessBCheckoutTests(FakeERPTestCase):
         self.assertFalse(Order.objects.filter(customer=self.user).exists())  # the ERP's answer wins
 
     def test_lost_answer_does_not_create_the_order_twice(self):
-        """createOrder worked in the ERP, but the answer got lost -> no second order."""
+        """The ERP saved the order, but the answer got lost."""
         self.put_in_cart(self.hobbit)
         original = self.erp.request
         state = {"failed_once": False}
 
         def flaky(method, url, **kwargs):
             response = original(method, url, **kwargs)
-            if url.endswith("createOrder") and not state["failed_once"]:
+            if method == "POST" and url.endswith("/Orders") and not state["failed_once"]:
                 state["failed_once"] = True
                 raise requests.Timeout("answer lost")
             return response
@@ -232,3 +237,12 @@ class ProcessBCheckoutTests(FakeERPTestCase):
 
         self.assertEqual(len(self.erp.orders), 1)
         self.assertEqual(Order.objects.filter(customer=self.user).count(), 1)
+
+    def test_purchase_history_updates_after_erp_status_changes(self):
+        self.put_in_cart(self.hobbit)
+        self.client.post(reverse("orders:checkout"))
+        url = reverse("accounts:history")
+
+        self.assertContains(self.client.get(url), ">Pending<")
+        self.erp.orders[0]["orderStatus_code"] = "SHIPPED"
+        self.assertContains(self.client.get(url), ">Shipped<")

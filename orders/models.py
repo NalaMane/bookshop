@@ -16,6 +16,7 @@ class Order(models.Model):
     shipping_address = models.TextField()  # copied from the profile at checkout
     total_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     erp_order_id = models.PositiveIntegerField(null=True, blank=True)
+    erp_order_uuid = models.UUIDField(null=True, blank=True, unique=True)
 
     class Meta:
         ordering = ["-created_at"]

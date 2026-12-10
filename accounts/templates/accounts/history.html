@@ -6,7 +6,7 @@
 <div class="card mb-3">
   <div class="card-header d-flex justify-content-between">
     <span>Order #{{ order.pk }} · {{ order.created_at|date:"d.m.Y H:i" }}</span>
-    <span class="badge bg-secondary">{{ order.get_status_display }}</span>
+    <span class="badge bg-secondary">{{ order.display_status }}</span>
   </div>
   <ul class="list-group list-group-flush">
     {% for item in order.items.all %}

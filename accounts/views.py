@@ -20,6 +20,7 @@ from orders.cart import (
     PRESERVED_CART_COOKIE,
     PRESERVED_CART_COOKIE_SALT,
 )
+from orders.status import add_live_order_status
 
 from .erp_customers import erp_link_status
 from .forms import AddressForm, RegisterForm, StyledPasswordChangeForm, UserUpdateForm
@@ -88,7 +89,8 @@ def profile(request):
 
 @login_required
 def purchase_history(request):
-    orders = request.user.orders.prefetch_related("items")
+    orders = list(request.user.orders.prefetch_related("items"))
+    add_live_order_status(orders)
     return render(request, "accounts/history.html", {"orders": orders})
 
 

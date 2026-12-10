@@ -4,6 +4,7 @@ Run: python manage.py test bookshop
 """
 from decimal import Decimal
 from unittest import mock
+from uuid import UUID
 
 import requests
 from django.test import SimpleTestCase, override_settings
@@ -15,6 +16,7 @@ PRODUCTS = [
     {"ID": "uuid-dune", "productID": "9780441172719", "name": "Dune", "price": 10.5, "currency": "EUR", "stock": 0},
 ]
 CUSTOMERS = [{"customerID": "uuid-drumm", "name": "Christian Drumm", "email": "drumm@fh-aachen.de"}]
+ORDER_UUID = UUID("bb66423b-b6e8-407c-ab7d-2a083727b629")
 
 
 def response(status=200, json=None, text=""):
@@ -82,63 +84,62 @@ class ERPClientTests(SimpleTestCase):
         self.assertIsNone(erp.find_customer(""))
 
     # --- orders
-    def test_create_order(self):
-        new_order = {"orderID": 6, "customer": "uuid-drumm", "orderAmount": 29.98, "items": []}
+    @mock.patch.object(erp, "uuid4", return_value=ORDER_UUID)
+    def test_create_order(self, _uuid4):
+        new_order = {"ID": str(ORDER_UUID), "orderID": 6}
         self.request.side_effect = [
-            response(json=PRODUCTS),            # products()  -> map ISBN to UUID
-            response(json=[{"orderID": 5}]),    # orders()    -> highest ID before
-            response(204),                      # createOrder -> empty answer
-            response(json=[{"orderID": 5}, new_order]),  # orders() -> find new ID
+            response(json=PRODUCTS),
+            response(201, json=new_order),
         ]
-        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 2)]), 6)
+        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 2)]), erp.ERPOrder(6, ORDER_UUID))
 
-        method, url = self.request.call_args_list[2].args
-        payload = self.request.call_args_list[2].kwargs["json"]["order"]
-        self.assertEqual((method, url.rsplit("/", 1)[1]), ("POST", "createOrder"))
-        self.assertEqual(payload["customer"], "uuid-drumm")
+        method, url = self.request.call_args.args
+        payload = self.request.call_args.kwargs["json"]
+        self.assertEqual((method, url.rsplit("/", 1)[1]), ("POST", "Orders"))
+        self.assertEqual(payload["ID"], str(ORDER_UUID))
+        self.assertEqual(payload["customer_ID"], "uuid-drumm")
         self.assertEqual(payload["orderAmount"], 29.98)
-        self.assertEqual(payload["items"], [{"product": "uuid-hobbit", "quantity": 2, "itemAmount": 29.98, "currency": "EUR"}])
+        self.assertEqual(payload["items"], [{"product_ID": "uuid-hobbit", "quantity": 2, "itemAmount": 29.98, "currency_code": "EUR"}])
 
     def test_create_order_not_enough_stock(self):
         self.request.side_effect = [
             response(json=PRODUCTS),
-            response(json=[]),
             response(409, json={"error": {"code": "409", "message": "100 exceeds stock for product #9780547928227"}}),
         ]
         with self.assertRaises(erp.InsufficientStock) as ctx:
             erp.create_order("uuid-drumm", [("9780547928227", 100)])
         self.assertIn("exceeds stock", ctx.exception.message)
-        self.assertEqual(self.request.call_count, 3)  # 409 is not retried
+        self.assertEqual(self.request.call_count, 2)  # 409 is not retried
 
     def test_create_order_unknown_isbn(self):
         self.request.return_value = response(json=PRODUCTS)
         with self.assertRaises(erp.ERPBusinessError):
             erp.create_order("uuid-drumm", [("0000000000000", 1)])
 
-    def test_create_order_no_duplicate_on_lost_answer(self):
-        """The ERP saved the order but the answer timed out -> no second createOrder."""
-        new_order = {"orderID": 1, "customer": "uuid-drumm", "orderAmount": 14.99}
+    @mock.patch.object(erp, "uuid4", return_value=ORDER_UUID)
+    def test_create_order_no_duplicate_on_lost_answer(self, _uuid4):
+        new_order = {"ID": str(ORDER_UUID), "orderID": 1}
         self.request.side_effect = [
             response(json=PRODUCTS),
-            response(json=[]),
-            requests.Timeout(),                # createOrder: answer lost
-            response(json=[new_order]),        # orders(): it's there
+            requests.Timeout(),
+            response(json={"value": [new_order]}),
         ]
-        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 1)]), 1)
+        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 1)]), erp.ERPOrder(1, ORDER_UUID))
         posts = [c for c in self.request.call_args_list if c.args[0] == "POST"]
         self.assertEqual(len(posts), 1)
 
-    def test_create_order_retries_when_first_try_did_not_arrive(self):
-        new_order = {"orderID": 1, "customer": "uuid-drumm", "orderAmount": 14.99}
+    @mock.patch.object(erp, "uuid4", return_value=ORDER_UUID)
+    def test_create_order_retries_when_first_try_did_not_arrive(self, _uuid4):
+        new_order = {"ID": str(ORDER_UUID), "orderID": 1}
         self.request.side_effect = [
             response(json=PRODUCTS),
-            response(json=[]),
-            requests.ConnectionError(),        # createOrder try 1 fails
-            response(json=[]),                 # orders(): not there -> retry
-            response(204),                     # createOrder try 2 OK
-            response(json=[new_order]),
+            requests.ConnectionError(),
+            response(json={"value": []}),
+            response(201, json=new_order),
         ]
-        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 1)]), 1)
+        self.assertEqual(erp.create_order("uuid-drumm", [("9780547928227", 1)]), erp.ERPOrder(1, ORDER_UUID))
+        posts = [c.kwargs["json"]["ID"] for c in self.request.call_args_list if c.args[0] == "POST"]
+        self.assertEqual(posts, [str(ORDER_UUID), str(ORDER_UUID)])
 
     def test_is_available(self):
         self.request.return_value = response(json=CUSTOMERS)

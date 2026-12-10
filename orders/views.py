@@ -1,7 +1,7 @@
 """Cart & orders app - owner: Agasi.
 
 Basic working cart (add / +/- quantity / remove) and checkout.
-Order status is changed by staff in /admin (Orders list). Improve freely.
+ERP-linked orders display their current fulfillment status from the ERP.
 """
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -17,6 +17,7 @@ from bookshop import erp_client as erp
 
 from .cart import Cart
 from .models import Order, OrderItem
+from .status import add_live_order_status
 
 
 def _is_ajax(request):
@@ -150,7 +151,7 @@ def checkout(request):
 
         try:
             erp_customer = erp_customer_for(request.user)
-            erp_order_id = erp.create_order(
+            erp_order = erp.create_order(
                 erp_customer.id,
                 [(item["product"].erp_id, item["quantity"]) for item in items],
             )
@@ -171,7 +172,8 @@ def checkout(request):
             order = Order.objects.create(
                 customer=request.user,
                 shipping_address=shipping_address,
-                erp_order_id=erp_order_id,
+                erp_order_id=erp_order.number,
+                erp_order_uuid=erp_order.uuid,
             )
             for item in items:
                 product = item["product"]
@@ -184,7 +186,7 @@ def checkout(request):
                 )
             order.recalculate_total()
         cart.clear()
-        messages.success(request, f"Thank you! Your order was placed (ERP order #{erp_order_id}).")
+        messages.success(request, f"Thank you! Your order was placed (ERP order #{erp_order.number}).")
         return redirect("orders:detail", pk=order.pk)
 
     return render(request, "orders/checkout.html", {"items": items, "total": cart.total()})
@@ -193,4 +195,5 @@ def checkout(request):
 @login_required
 def order_detail(request, pk):
     order = get_object_or_404(Order, pk=pk, customer=request.user)
+    add_live_order_status([order])
     return render(request, "orders/order_detail.html", {"order": order})

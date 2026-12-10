@@ -10,9 +10,10 @@ functions below:
     erp.get_stock("9780547928227")     # -> 24, or None if the ERP doesn't know the ISBN
     erp.get_stock_map()                # -> {"9780547928227": 24, ...}  (one call for a list page)
     erp.find_customer("a@b.de")        # -> ERP customer UUID, or None
-    erp.create_order(customer_id, [("9780547928227", 2)])   # -> ERP order ID (int)
+    erp.create_order(customer_id, [("9780547928227", 2)])   # -> ERP order number and UUID
 
-ERP REST API: <ERP_API_URL>/products(), /customers(), /orders(), POST /createOrder
+The ERP REST API handles products and customers. The OData Orders entity
+returns the order UUID at creation and exposes the current fulfillment status.
 Login: Basic Auth with the technical user (role "system-integration").
 URL, user, password, timeout and retries come from settings.py / .env.
 
@@ -26,13 +27,16 @@ All of them inherit from ERPError, so `except erp.ERPError` catches everything.
 Retry rules: only technical errors are retried (connection error, timeout, 5xx),
 with a short pause (0.5 s, 1 s, …). A business "no" (409/422) or a login error
 is never retried – asking again won't change the answer.
-createOrder is special: a retry could create the order twice, so before
-retrying we look in orders() whether the first try already got through.
+Order creation uses the same UUID on each retry and checks whether the ERP
+already saved that order before retrying.
 """
 import logging
 import time
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from urllib.parse import quote, urlencode
+from uuid import UUID, uuid4
 
 import requests
 from django.conf import settings
@@ -102,12 +106,12 @@ def _raise_for_status(response):
     raise ERPBusinessError(message, status)
 
 
-def _send(method, function, payload=None):
+def _send(method, function, payload=None, *, base_url=None):
     """One HTTP call, no retry. Technical problems become ERPUnavailable."""
     try:
         response = _session.request(
             method,
-            _url(function),
+            _url(function) if base_url is None else f"{base_url.rstrip('/')}/{function}",
             json=payload,
             auth=(settings.ERP_USER, settings.ERP_PASSWORD),
             timeout=settings.ERP_TIMEOUT,
@@ -127,13 +131,16 @@ def _pause(attempt):
     time.sleep(settings.ERP_RETRY_DELAY * (2 ** (attempt - 1)))
 
 
-def _call(method, function, payload=None):
+def _call(method, function, payload=None, *, base_url=None):
     """HTTP call with retries for technical errors only. Returns parsed JSON (or None)."""
     attempts = max(1, settings.ERP_RETRIES)
     for attempt in range(1, attempts + 1):
         try:
-            response = _send(method, function, payload)
-            return response.json() if response.content else None
+            response = _send(method, function, payload, base_url=base_url)
+            try:
+                return response.json() if response.content else None
+            except ValueError as error:
+                raise ERPUnavailable("The ERP returned an invalid JSON response.") from error
         except ERPUnavailable as error:
             logger.warning("ERP %s %s failed (try %s/%s): %s", method, function, attempt, attempts, error)
             if attempt == attempts:
@@ -198,24 +205,60 @@ def get_orders():
     return _call("GET", "orders()") or []
 
 
-def _max_order_id():
-    return max((o.get("orderID") or 0 for o in get_orders()), default=0)
+@dataclass(frozen=True)
+class ERPOrder:
+    number: int
+    uuid: UUID
 
 
-def _find_new_order(after_id, customer_id, amount):
-    """The order we just created: newer than after_id, same customer and amount."""
-    matches = [
-        o
-        for o in get_orders()
-        if (o.get("orderID") or 0) > after_id
-        and o.get("customer") == customer_id
-        and Decimal(str(o.get("orderAmount") or 0)) == amount
-    ]
-    return max(matches, key=lambda o: o["orderID"])["orderID"] if matches else None
+def _odata_url():
+    if settings.ERP_ODATA_URL:
+        return settings.ERP_ODATA_URL
+    erp_root = settings.ERP_API_URL.rstrip("/").removesuffix("/rest/api")
+    return f"{erp_root}/odata/v4/simple-erp"
+
+
+def _order_reference(order, order_uuid):
+    if isinstance(order, dict) and order.get("ID") == str(order_uuid):
+        number = order.get("orderID")
+        if type(number) is int and number > 0:
+            return ERPOrder(number, order_uuid)
+    raise ERPUnavailable("The ERP did not return a valid order reference.")
+
+
+def _read_orders(filter_expression, fields):
+    query = urlencode({"$filter": filter_expression, "$select": fields}, quote_via=quote)
+    result = _call("GET", f"Orders?{query}", base_url=_odata_url())
+    if not isinstance(result, dict) or not isinstance(result.get("value"), list):
+        raise ERPUnavailable("The ERP did not return an order list.")
+    return result["value"]
+
+
+def _find_created_order(order_uuid):
+    orders = _read_orders(f"ID eq {order_uuid}", "ID,orderID")
+    return _order_reference(orders[0], order_uuid) if orders else None
+
+
+def get_order_statuses(order_uuids):
+    """Fetch current ERP status codes for the supplied order UUIDs."""
+    ids = sorted(str(order_uuid) for order_uuid in order_uuids)
+    statuses = {}
+    # Keep the filter small enough for a GET even for a long purchase history.
+    for offset in range(0, len(ids), 50):
+        batch = ", ".join(ids[offset:offset + 50])
+        orders = _read_orders(f"ID in ({batch})", "ID,orderStatus_code")
+        for order in orders:
+            if (
+                isinstance(order, dict)
+                and isinstance(order.get("ID"), str)
+                and isinstance(order.get("orderStatus_code"), str)
+            ):
+                statuses[order["ID"]] = order["orderStatus_code"]
+    return statuses
 
 
 def create_order(customer_id, items, currency="EUR"):
-    """Create a purchase order in the ERP and return its ERP order ID.
+    """Create a purchase order in the ERP and return its number and UUID.
 
     customer_id: ERP customer UUID (see find_customer / settings.ERP_DEFAULT_CUSTOMER_ID)
     items:       [(isbn, quantity), …]
@@ -241,52 +284,49 @@ def create_order(customer_id, items, currency="EUR"):
         line_amount = (product["price"] * int(quantity)).quantize(Decimal("0.01"))
         order_items.append(
             {
-                "product": product["ID"],
+                "product_ID": product["ID"],
                 "quantity": int(quantity),
                 "itemAmount": float(line_amount),
-                "currency": currency,
+                "currency_code": currency,
             }
         )
     total = sum((Decimal(str(i["itemAmount"])) for i in order_items), Decimal("0")).quantize(Decimal("0.01"))
 
+    order_uuid = uuid4()
     payload = {
-        "order": {
-            "customer": customer_id,
-            "orderDate": date.today().isoformat(),
-            "orderAmount": float(total),
-            "currency": currency,
-            "items": order_items,
-        }
+        "ID": str(order_uuid),
+        "customer_ID": customer_id,
+        "orderDate": date.today().isoformat(),
+        "orderAmount": float(total),
+        "currency_code": currency,
+        "items": order_items,
     }
-
-    # createOrder returns nothing, so remember the highest order ID before,
-    # then find the new order afterwards. Same trick protects the retries.
-    before_id = _max_order_id()
     attempts = max(1, settings.ERP_RETRIES)
     for attempt in range(1, attempts + 1):
         try:
-            _send("POST", "createOrder", payload)
-            break
-        except ERPUnavailable as error:
-            logger.warning("ERP createOrder failed (try %s/%s): %s", attempt, attempts, error)
-            # Maybe the ERP saved the order but the answer got lost – don't order twice.
+            response = _send("POST", "Orders", payload, base_url=_odata_url())
             try:
-                existing = _find_new_order(before_id, customer_id, total)
+                return _order_reference(response.json(), order_uuid)
+            except ValueError as error:
+                raise ERPUnavailable("The ERP returned an invalid order confirmation.") from error
+        except ERPUnavailable as error:
+            logger.warning("ERP order creation failed (try %s/%s): %s", attempt, attempts, error)
+            try:
+                existing = _find_created_order(order_uuid)
             except ERPUnavailable:
                 existing = None
             if existing is not None:
-                logger.info("ERP order %s was created despite the error – not retrying.", existing)
                 return existing
             if attempt == attempts:
                 raise
             _pause(attempt)
-
-    order_id = _find_new_order(before_id, customer_id, total)
-    if order_id is None:
-        # Shouldn't happen: the ERP said OK but we can't see the order.
-        raise ERPUnavailable("ERP accepted the order but it could not be found in orders().")
-    logger.info("ERP order %s created for customer %s (%s %s).", order_id, customer_id, total, currency)
-    return order_id
+        except ERPBusinessError:
+            # A previous request may have committed between the lookup and retry.
+            if attempt > 1:
+                existing = _find_created_order(order_uuid)
+                if existing is not None:
+                    return existing
+            raise
 
 
 # --------------------------------------------------------------------------- health
