@@ -9,6 +9,7 @@ class Order(models.Model):
         PENDING = "pending", "Pending"
         SHIPPED = "shipped", "Shipped"
         COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"  # Lab 6: the ERP rejected the order message
 
     customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="orders")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -17,6 +18,8 @@ class Order(models.Model):
     total_price = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     erp_order_id = models.PositiveIntegerField(null=True, blank=True)
     erp_order_uuid = models.UUIDField(null=True, blank=True, unique=True)
+    # Lab 6: why the ERP rejected the order (from the response queue), shown to the customer
+    erp_message = models.CharField(max_length=500, blank=True, default="", db_default="")  # db_default: teammates without this code can still save orders
 
     class Meta:
         ordering = ["-created_at"]

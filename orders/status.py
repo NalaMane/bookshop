@@ -19,9 +19,15 @@ ERP_STATUS_ACTIONS = {
 }
 
 
+def _in_erp(order):
+    """Lab 6: an order sent as a message only exists in the ERP once its answer
+    (CONFIRMED + ERP order number) has arrived. Until then it is "waiting for ERP"."""
+    return order.erp_order_id is not None
+
+
 def add_live_order_status(orders):
     """Set each customer-visible status using the exact ERP order UUID."""
-    order_uuids = {order.erp_order_uuid for order in orders if order.erp_order_uuid}
+    order_uuids = {order.erp_order_uuid for order in orders if order.erp_order_uuid and _in_erp(order)}
     statuses = {}
     if order_uuids:
         try:
@@ -31,7 +37,11 @@ def add_live_order_status(orders):
 
     for order in orders:
         order.erp_status_code = statuses.get(str(order.erp_order_uuid))
-        if order.erp_order_uuid or order.erp_order_id is not None:
+        if order.status == order.Status.FAILED:
+            order.display_status = f"Failed: {order.erp_message}" if order.erp_message else "Failed"
+        elif _in_erp(order):
             order.display_status = ERP_STATUS_LABELS.get(order.erp_status_code, "Status unavailable")
+        elif order.erp_order_uuid:
+            order.display_status = "Pending (waiting for ERP confirmation)"
         else:
             order.display_status = order.get_status_display()
