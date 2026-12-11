@@ -1,0 +1,150 @@
+# Lab 6 – main route (owner: Svenja)
+#
+#   Shop --JSON--> RabbitMQ "shop-orders" --> this route --> ERP  POST /odata/v4/simple-erp/Orders
+#   Shop <--JSON-- RabbitMQ "shop-order-responses" <-----------+
+#
+# EIP: Point-to-Point Channel, Event-Driven Consumer, Content Enricher (direct:enrich-order, Fabian),
+#      Message Translator (jq), Correlation Identifier (correlationId = order UUID = ERP order ID),
+#      Return Address (fixed reply queue shop-order-responses).
+#
+# Error handling (onException / retry / FAILED answer / dead letter queue) is Fabian's part.
+# It can send a FAILED answer by calling direct:send-order-response with the answer JSON as body.
+- route:
+    id: shop-orders-to-erp
+    description: Create shop orders in the ERP
+    from:
+      id: consume-shop-orders
+      description: Consume order messages from RabbitMQ
+      uri: kamelet:spring-rabbitmq-source
+      parameters:
+        host: rabbitmq
+        port: 5672
+        exchangeName: default
+        queues: shop-orders
+        username: "{{env:MQ_USER}}"
+        password: "{{env:MQ_PASSWORD}}"
+      steps:
+        - convertBodyTo:
+            id: order-body-to-string
+            type: java.lang.String
+        - log:
+            id: log-order-received
+            message: "Order message received: ${body}"
+        # Correlation Identifier: kept for the answer, whatever happens to the body later
+        - setProperty:
+            id: remember-correlation-id
+            name: correlationId
+            expression:
+              jq:
+                expression: .correlationId
+                resultType: java.lang.String
+        - setProperty:
+            id: remember-order-date
+            name: orderDate
+            expression:
+              simple:
+                expression: ${date:now:yyyy-MM-dd}
+        # Content Enricher (Fabian): adds customerId (by email) and productId + price (by ISBN)
+        - to:
+            id: enrich-order
+            description: Look up ERP customer and product IDs
+            uri: direct:enrich-order
+        # Message Translator: shop format -> ERP OData deep insert (order + items)
+        - setBody:
+            id: translate-to-odata-order
+            description: Shop order to ERP OData order
+            expression:
+              jq:
+                expression: |-
+                  . as $o
+                  | ($o.items | map({
+                      product_ID: .productId,
+                      quantity: .quantity,
+                      itemAmount: ((((.price | tonumber) * .quantity * 100) + 0.5 | floor) / 100),
+                      currency_code: (.currency // "EUR")
+                    })) as $items
+                  | {
+                      ID: $o.correlationId,
+                      customer_ID: $o.customerId,
+                      orderDate: property("orderDate"),
+                      orderAmount: (((($items | map(.itemAmount) | add) * 100) + 0.5 | floor) / 100),
+                      currency_code: "EUR",
+                      items: $items
+                    }
+        - convertBodyTo:
+            id: odata-body-to-string
+            type: java.lang.String
+        - log:
+            id: log-odata-request
+            message: "POST Orders to ERP: ${body}"
+        # RabbitMQ headers must not leak into the HTTP request
+        - removeHeaders:
+            id: clear-mq-headers
+            pattern: "*"
+        - setHeader:
+            id: set-http-method
+            name: CamelHttpMethod
+            expression:
+              constant:
+                expression: POST
+        - setHeader:
+            id: set-content-type
+            name: Content-Type
+            expression:
+              constant:
+                expression: application/json
+        - to:
+            id: create-erp-order
+            description: ERP OData service - create order
+            uri: "{{erp.odata.url:http://host.docker.internal:4004/odata/v4/simple-erp}}/Orders"
+            parameters:
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              authenticationPreemptive: true
+        - convertBodyTo:
+            id: erp-body-to-string
+            type: java.lang.String
+        - log:
+            id: log-erp-response
+            message: "ERP created order: ${body}"
+        # Message Translator: ERP answer -> shop answer
+        - setBody:
+            id: translate-to-shop-answer
+            description: ERP order to shop answer
+            expression:
+              jq:
+                expression: |-
+                  {correlationId: property("correlationId"), status: "CONFIRMED", erpOrderId: .orderID, message: ""}
+        - to:
+            id: answer-shop
+            uri: direct:send-order-response
+
+- route:
+    id: send-order-response
+    description: Send the answer to the shop
+    from:
+      id: order-response-in
+      uri: direct:send-order-response
+      steps:
+        - removeHeaders:
+            id: clear-http-headers
+            pattern: "*"
+        # jq returns a JSON object; RabbitMQ needs text/bytes
+        - convertBodyTo:
+            id: answer-body-to-string
+            type: java.lang.String
+        - log:
+            id: log-order-response
+            message: "Answer to shop: ${body}"
+        - to:
+            id: send-to-shop-order-responses
+            description: Send answer to RabbitMQ
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: shop-order-responses
