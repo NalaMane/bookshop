@@ -1,9 +1,18 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Order #{{ order.pk }}{% endblock %}
 {% block content %}
 <h1>Order #{{ order.pk }}</h1>
-<p>Placed {{ order.created_at|date:"d.m.Y H:i" }} · Status: <span class="badge bg-secondary">{{ order.display_status }}</span></p>
-{% if order.erp_order_id %}<p>ERP order #{{ order.erp_order_id }}</p>{% endif %}
+<div aria-live="polite"{% if order.awaiting_erp_confirmation %} id="order-status" data-status-url="{% url 'orders:detail' order.pk %}?status=1"{% endif %}>
+  <p>Placed {{ order.created_at|date:"d.m.Y H:i" }} · Status: <span class="badge bg-secondary" data-status-label>{{ order.display_status }}</span></p>
+  <p data-erp-order-number{% if not order.erp_order_id %} hidden{% endif %}>{% if order.erp_order_id %}ERP order #{{ order.erp_order_id }}{% endif %}</p>
+  {% if order.awaiting_erp_confirmation %}
+    <p data-status-refresh><a href="{% url 'orders:detail' order.pk %}">Refresh order status</a></p>
+  {% endif %}
+</div>
+{% if order.awaiting_erp_confirmation %}
+  <script defer src="{% static 'js/order-status.js' %}"></script>
+{% endif %}
 <ul class="list-group mb-3">
   {% for item in order.items.all %}
   <li class="list-group-item d-flex justify-content-between">

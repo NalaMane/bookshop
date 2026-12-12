@@ -41,7 +41,7 @@ def add_live_order_status(orders):
             order.display_status = f"Failed: {order.erp_message}" if order.erp_message else "Failed"
         elif _in_erp(order):
             order.display_status = ERP_STATUS_LABELS.get(order.erp_status_code, "Status unavailable")
-        elif order.erp_order_uuid:
+        elif order.awaiting_erp_confirmation:
             order.display_status = "Pending (waiting for ERP confirmation)"
         else:
             order.display_status = order.get_status_display()

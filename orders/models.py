@@ -27,6 +27,14 @@ class Order(models.Model):
     def __str__(self):
         return f"Order #{self.pk} ({self.customer.username})"
 
+    @property
+    def awaiting_erp_confirmation(self):
+        return (
+            self.erp_order_uuid is not None
+            and self.erp_order_id is None
+            and self.status != self.Status.FAILED
+        )
+
     def recalculate_total(self):
         self.total_price = sum(item.subtotal for item in self.items.all())
         self.save(update_fields=["total_price"])

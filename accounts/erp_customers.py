@@ -1,12 +1,21 @@
-"""Resolve the ERP customer for a Bookshop checkout."""
+"""Resolve the ERP customer for a Bookshop account."""
+import logging
+
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+
 from bookshop import erp_client as erp
+
+logger = logging.getLogger(__name__)
 
 
 def erp_customer_for(user):
-    """Return the matching ERP customer UUID or create the customer at checkout."""
+    """Return the matching ERP customer UUID or create the customer."""
     email = user.email.strip().lower()
-    if not email:
-        raise erp.ERPBusinessError("Please add an email address to your profile before ordering.")
+    try:
+        validate_email(email)
+    except ValidationError as error:
+        raise erp.ERPBusinessError("Please add a valid email address to your profile.") from error
 
     profile = user.profile
     address = {
@@ -32,6 +41,14 @@ def erp_customer_for(user):
     )
 
 
+def sync_erp_customer(user):
+    """Try to provision the ERP customer while allowing the shop to run offline."""
+    try:
+        erp_customer_for(user)
+    except erp.ERPError as error:
+        logger.warning("ERP customer sync failed for Bookshop user %s: %s", user.pk, error)
+
+
 def erp_link_status(user):
     """Describe the customer link on the profile page without creating a record."""
     if not user.email:
@@ -40,7 +57,7 @@ def erp_link_status(user):
         if erp.is_available():
             if erp.find_customer(user.email):
                 return "Your account is linked to your customer account in our ERP (same email)."
-            return "Your ERP customer record will be created when you place an order."
+            return "Bookshop will create your ERP customer record when you sign in or place an order."
     except erp.ERPError:
         pass
     return "The ERP is not reachable right now, so we can't check your ERP customer account."

@@ -14,6 +14,7 @@ from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
+from accounts.erp_customers import sync_erp_customer
 from products.models import Product
 from products.stock import add_live_stock
 
@@ -202,7 +203,9 @@ def checkout(request):
 
     # A reply may arrive as soon as the broker accepts the message. The order
     # and its lines must already be committed and visible to the listener.
-    if order.erp_order_id is None and order.status != Order.Status.FAILED:
+    if order.awaiting_erp_confirmation:
+        # Also cover existing sign-ins and local ERPs that have restarted.
+        sync_erp_customer(request.user)
         try:
             send_order_message(order)
         except MessagingUnavailable:
@@ -218,7 +221,7 @@ def checkout(request):
 
     cart.clear()
     request.session.pop(CHECKOUT_ATTEMPT_KEY, None)
-    messages.success(request, "Order submitted. Check this page for the ERP response.")
+    messages.success(request, f"Bookshop order #{order.pk} submitted.")
     return redirect("orders:detail", pk=order.pk)
 
 
@@ -226,4 +229,13 @@ def checkout(request):
 def order_detail(request, pk):
     order = get_object_or_404(Order, pk=pk, customer=request.user)
     add_live_order_status([order])
+    if request.GET.get("status") == "1":
+        return JsonResponse(
+            {
+                "status": order.display_status,
+                "erp_order_id": order.erp_order_id,
+                "awaiting_confirmation": order.awaiting_erp_confirmation,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
     return render(request, "orders/order_detail.html", {"order": order})

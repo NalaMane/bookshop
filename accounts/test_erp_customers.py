@@ -79,7 +79,7 @@ class ProfileERPStatusTests(TestCase):
     @mock.patch.object(erp, "find_customer", return_value=None)
     @mock.patch.object(erp, "create_customer")
     def test_not_linked(self, create_customer, _):
-        self.assertIn("created when you place an order", self.profile_text())
+        self.assertIn("create your ERP customer record when you sign in or place an order", self.profile_text())
         create_customer.assert_not_called()
 
     def test_erp_down(self):

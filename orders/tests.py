@@ -43,6 +43,9 @@ class OrderTests(TestCase):
         publisher = mock.patch.object(views, "send_order_message")
         self.send_order_message = publisher.start()
         self.addCleanup(publisher.stop)
+        customer_sync = mock.patch.object(views, "sync_erp_customer")
+        customer_sync.start()
+        self.addCleanup(customer_sync.stop)
         self.erp_order = erp.ERPOrder(42, uuid4())
         status_lookup = mock.patch.object(
             erp, "get_order_statuses", return_value={str(self.erp_order.uuid): "NEW"}

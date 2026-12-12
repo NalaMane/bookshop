@@ -22,7 +22,7 @@ from orders.cart import (
 )
 from orders.status import add_live_order_status
 
-from .erp_customers import erp_link_status
+from .erp_customers import erp_link_status, sync_erp_customer
 from .forms import AddressForm, RegisterForm, StyledPasswordChangeForm, UserUpdateForm
 
 
@@ -43,6 +43,7 @@ class PreservingLoginView(LoginView):
         response = super().form_valid(form)
         self.request.session[CART_SESSION_KEY] = cart
         self.request.session.modified = True
+        sync_erp_customer(form.get_user())
         return response
 
 
@@ -51,6 +52,7 @@ def register(request):
     if form.is_valid():
         user = form.save()
         login(request, user)
+        sync_erp_customer(user)
         messages.success(request, "Welcome! Your account was created.")
         return redirect("products:list")
     return render(request, "accounts/register.html", {"form": form})
