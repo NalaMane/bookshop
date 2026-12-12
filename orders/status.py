@@ -20,8 +20,7 @@ ERP_STATUS_ACTIONS = {
 
 
 def _in_erp(order):
-    """Lab 6: an order sent as a message only exists in the ERP once its answer
-    (CONFIRMED + ERP order number) has arrived. Until then it is "waiting for ERP"."""
+    """Bookshop can display live fulfillment status once it has the ERP order number."""
     return order.erp_order_id is not None
 
 

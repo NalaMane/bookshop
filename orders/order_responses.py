@@ -31,7 +31,7 @@ FAILED = "FAILED"
 
 
 class InvalidResponse(ValueError):
-    """The message can't be understood – it goes to the dead letter queue, not back to the queue."""
+    """The listener rejects an invalid reply without requeueing it."""
 
 
 def parse_response(body):

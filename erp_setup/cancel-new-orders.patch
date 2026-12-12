@@ -1,0 +1,28 @@
+diff --git a/src/simple-erp/srv/simpleerp.js b/src/simple-erp/srv/simpleerp.js
+index 9da9da2..bd14f89 100644
+--- a/src/simple-erp/srv/simpleerp.js
++++ b/src/simple-erp/srv/simpleerp.js
+@@ -103,15 +103,11 @@ async function updateProductStock(items, req) {
+ async function updateOrderStatus(req, newStatus) {
+-  const currentStatus = await SELECT.one(`orderStatus_code`)
+-    .from(req.subject)
+-    .where({ ID: req.data.ID });
+-  if (currentStatus !== "NEW" && newStatus === "CANCELED") {
+-    req.error(
+-      422,
+-      "Cannot cancel an order that is not in new state.",
+-      "orderStatus_code",
+-    );
+-  } else {
+-    await UPDATE(req.subject).with({ orderStatus_code: newStatus });
+-    return SELECT.one.from(req.subject);
++  const update = UPDATE(req.subject).with({ orderStatus_code: newStatus });
++  if (newStatus === "CANCELED") {
++    update.where({ orderStatus_code: "NEW" });
++  }
++  const changed = await update;
++  if (newStatus === "CANCELED" && !changed) {
++    return req.reject(422, "Cannot cancel an order that is not in new state.", "orderStatus_code");
+   }
++  return SELECT.one.from(req.subject);
+ }

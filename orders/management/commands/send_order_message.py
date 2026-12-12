@@ -2,8 +2,8 @@
 
     python manage.py send_order_message 42
 
-Useful to test the Karavan route before the checkout sends messages itself.
-If the order has no erp_order_uuid yet, a new one is saved first (it is the correlationId).
+Use a saved test order to exercise the Karavan route independently of checkout.
+If the test order has no ERP UUID, the command saves the correlation ID before sending.
 """
 from django.core.management.base import BaseCommand, CommandError
 

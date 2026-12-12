@@ -1,8 +1,4 @@
-"""Accounts app - owner: Ami.
-
-Basic working versions of register / login / logout / profile / purchase history.
-Improve freely: validation messages, styling, password change, etc.
-"""
+"""Account views for registration, sign-in, profiles, and purchase history."""
 from django.contrib import messages
 import json
 

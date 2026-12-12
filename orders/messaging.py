@@ -7,20 +7,16 @@ Message (JSON), agreed with the team (see karavan/shop-order-integration/README.
     {"correlationId": "<Order.erp_order_uuid>", "customerEmail": "anna@example.com",
      "items": [{"isbn": "9780547928227", "quantity": 2}]}
 
-How to use it in the checkout (Agasi):
-    order = Order.objects.create(..., erp_order_uuid=new_correlation_id())   # save FIRST
-    ... create the OrderItems ...
-    send_order_message(order)          # raises MessagingUnavailable if RabbitMQ is down
+Checkout commits the order, its items, and the correlation UUID before calling
+send_order_message(order). A retry of the same checkout reuses that UUID.
 
 Enterprise Integration Patterns:
-- Document Message: the message carries the whole order, Karavan needs nothing else from the shop.
+- Document Message: the message contains the customer email and item references for the ERP lookups.
 - Correlation Identifier: correlationId = the order's UUID; it is also set as the AMQP
   correlation_id/message_id property. The answer is matched by it (order_responses.py).
 - Point-to-Point Channel: one durable queue "shop-orders", consumed by one Karavan route.
-- Guaranteed Delivery: durable queue + persistent message + publisher confirms, so
-  send_order_message() only returns after RabbitMQ has stored the message.
-- Retries: connection problems are retried a few times; after that the caller decides
-  (MessagingUnavailable), the order is never sent half-way.
+- The publisher sends a persistent message to a durable queue and waits for RabbitMQ's confirmation.
+- Retries: a connection interruption can hide a successful publish, so retries use the same UUID.
 """
 import json
 import logging

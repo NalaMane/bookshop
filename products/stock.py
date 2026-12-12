@@ -4,7 +4,8 @@ The ERP is the single source of truth for stock. The shop does NOT use its own
 `Product.stock` field anymore – it asks the ERP (via bookshop/erp_client.py).
 
 To keep pages fast, the answer is cached for a few seconds (STOCK_CACHE_SECONDS).
-Checkout never uses this cache – there the ERP checks the stock itself (createOrder).
+Karavan checks ERP stock when processing the order, then Mini-ERP validates
+stock again during order creation.
 """
 import logging
 
