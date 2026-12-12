@@ -11,14 +11,15 @@ from products.models import Product
 from bookshop import erp_client as erp
 
 from .cart import CART_SESSION_KEY, MAX_ITEM_QUANTITY
+from .messaging import MessagingUnavailable
 from .models import Order
 from . import views
 
 
 class OrderTests(TestCase):
     def setUp(self):
-        self.book = Product.objects.create(name="Dune", price="10.00", stock=10)
-        self.user = User.objects.create_user("anna", password="test-password")
+        self.book = Product.objects.create(name="Dune", price="10.00", stock=10, erp_id="9780441172719")
+        self.user = User.objects.create_user("anna", "anna@example.com", password="test-password")
         self.user.profile.address = "Main Street 1, 52062 Aachen"
         self.user.profile.country = "DE"
         self.user.profile.save()
@@ -39,15 +40,10 @@ class OrderTests(TestCase):
         self.live_view_stock.start()
         self.addCleanup(self.live_cart_stock.stop)
         self.addCleanup(self.live_view_stock.stop)
-        self.erp_customer = mock.patch.object(
-            views, "erp_customer_for", return_value="erp-customer"
-        )
+        publisher = mock.patch.object(views, "send_order_message")
+        self.send_order_message = publisher.start()
+        self.addCleanup(publisher.stop)
         self.erp_order = erp.ERPOrder(42, uuid4())
-        self.create_erp_order = mock.patch.object(erp, "create_order", return_value=self.erp_order)
-        self.erp_customer.start()
-        self.create_erp_order.start()
-        self.addCleanup(self.erp_customer.stop)
-        self.addCleanup(self.create_erp_order.stop)
         status_lookup = mock.patch.object(
             erp, "get_order_statuses", return_value={str(self.erp_order.uuid): "NEW"}
         )
@@ -67,24 +63,30 @@ class OrderTests(TestCase):
         self.assertEqual(order.items.first().quantity, 2)
         self.book.refresh_from_db()
         self.assertEqual(self.book.stock, 10)
-        self.assertEqual(order.erp_order_id, 42)
-        self.assertEqual(order.erp_order_uuid, self.erp_order.uuid)
+        self.assertIsNone(order.erp_order_id)
+        self.assertIsNotNone(order.erp_order_uuid)
+        self.send_order_message.assert_called_once_with(order)
         self.assertRedirects(response, reverse("orders:detail", args=[order.pk]))
 
-    def test_checkout_allows_reused_erp_order_id_after_erp_restart(self):
-        existing = Order.objects.create(
-            customer=self.user,
-            shipping_address="Existing address",
-            erp_order_id=42,
-        )
+    def test_checkout_reuses_saved_order_after_unconfirmed_publish(self):
         self.client.force_login(self.user)
         self.client.post(reverse("orders:cart_add", args=[self.book.pk]))
+        checkout_url = reverse("orders:checkout")
+        self.send_order_message.side_effect = [MessagingUnavailable("no confirmation"), None]
 
-        response = self.client.post(reverse("orders:checkout"))
+        first_response = self.client.post(checkout_url, follow=True)
+        order = Order.objects.get(customer=self.user)
+        self.assertContains(first_response, "couldn&#x27;t confirm that your order was sent")
+        self.assertEqual(self.client.session[CART_SESSION_KEY], {str(self.book.pk): 1})
 
-        new_order = Order.objects.exclude(pk=existing.pk).get(customer=self.user)
-        self.assertEqual(new_order.erp_order_id, 42)
-        self.assertRedirects(response, reverse("orders:detail", args=[new_order.pk]))
+        response = self.client.post(checkout_url)
+
+        self.assertRedirects(response, reverse("orders:detail", args=[order.pk]))
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(order.items.count(), 1)
+        sent_uuids = [call.args[0].erp_order_uuid for call in self.send_order_message.call_args_list]
+        self.assertEqual(sent_uuids, [order.erp_order_uuid, order.erp_order_uuid])
+        self.assertEqual(self.client.session[CART_SESSION_KEY], {})
 
     def test_purchase_history_reads_current_status_by_uuid(self):
         order = Order.objects.create(
@@ -250,24 +252,18 @@ class OrderTests(TestCase):
             {str(self.book.pk): 1},
         )
 
-    def test_checkout_rejects_stock_that_changed_after_add(self):
+    def test_checkout_requires_valid_email(self):
+        self.user.email = "invalid"
+        self.user.save(update_fields=["email"])
         self.client.force_login(self.user)
         self.client.post(reverse("orders:cart_add", args=[self.book.pk]))
-        self.create_erp_order.stop()
-        self.create_erp_order = mock.patch.object(
-            erp,
-            "create_order",
-            side_effect=erp.InsufficientStock("Only 0 left in stock."),
-        )
-        self.create_erp_order.start()
-        self.addCleanup(self.create_erp_order.stop)
 
-        response = self.client.post(reverse("orders:checkout"))
+        response = self.client.post(reverse("orders:checkout"), follow=True)
 
-        self.assertRedirects(response, reverse("orders:cart"))
+        self.assertRedirects(response, reverse("accounts:profile"))
+        self.assertContains(response, "Please add a valid email address")
         self.assertFalse(Order.objects.filter(customer=self.user).exists())
-        self.book.refresh_from_db()
-        self.assertEqual(self.book.stock, 10)
+        self.send_order_message.assert_not_called()
 
     def test_cart_update_rejects_invalid_quantity(self):
         self.client.post(reverse("orders:cart_add", args=[self.book.pk]))
@@ -326,13 +322,12 @@ class OrderTests(TestCase):
         self.client.force_login(self.user)
         self.client.post(reverse("orders:cart_add", args=[self.book.pk]))
 
-        with mock.patch.object(erp, "create_order") as create_order:
-            response = self.client.post(reverse("orders:checkout"), follow=True)
+        response = self.client.post(reverse("orders:checkout"), follow=True)
 
         self.assertRedirects(response, reverse("accounts:profile"))
         self.assertContains(response, "Missing: house number, country")
         self.assertEqual(self.client.session[CART_SESSION_KEY], {str(self.book.pk): 1})
-        create_order.assert_not_called()
+        self.send_order_message.assert_not_called()
 
     def test_empty_cart_cannot_be_checked_out(self):
         self.client.force_login(self.user)

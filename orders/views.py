@@ -3,8 +3,12 @@
 Basic working cart (add / +/- quantity / remove) and checkout.
 ERP-linked orders display their current fulfillment status from the ERP.
 """
+from uuid import UUID
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -12,12 +16,13 @@ from django.views.decorators.http import require_POST
 
 from products.models import Product
 from products.stock import add_live_stock
-from accounts.erp_customers import erp_customer_for
-from bookshop import erp_client as erp
 
 from .cart import Cart
+from .messaging import MessagingUnavailable, OrderMessageError, new_correlation_id, send_order_message
 from .models import Order, OrderItem
 from .status import add_live_order_status
+
+CHECKOUT_ATTEMPT_KEY = "checkout_attempt"
 
 
 def _is_ajax(request):
@@ -156,33 +161,34 @@ def checkout(request):
         messages.error(request, f"Please complete your shipping address before ordering. Missing: {', '.join(missing)}.")
         return redirect("accounts:profile")
 
-    if request.method == "POST":
-        try:
-            erp_customer_id = erp_customer_for(request.user)
-            erp_order = erp.create_order(
-                erp_customer_id,
-                [(item["product"].erp_id, item["quantity"]) for item in items],
-            )
-        except erp.InsufficientStock as error:
-            messages.error(request, error.message)
-            return redirect("orders:cart")
-        except erp.ERPUnavailable:
-            messages.error(request, "Orders cannot be placed right now. Please try again later.")
-            return redirect("orders:cart")
-        except erp.ERPBusinessError as error:
-            messages.error(request, error.message)
-            return redirect("orders:cart")
-        except erp.ERPConfigError:
-            messages.error(request, "The ERP is not configured correctly. Please try again later.")
-            return redirect("orders:cart")
+    try:
+        validate_email(request.user.email.strip())
+    except ValidationError:
+        messages.error(request, "Please add a valid email address to your profile before ordering.")
+        return redirect("accounts:profile")
 
-        with transaction.atomic():
-            order = Order.objects.create(
-                customer=request.user,
-                shipping_address=profile.address,
-                erp_order_id=erp_order.number,
-                erp_order_uuid=erp_order.uuid,
-            )
+    unavailable_books = [item["product"].name for item in items if not item["product"].erp_id]
+    if unavailable_books:
+        messages.error(request, f"These books are missing an ERP product ID: {', '.join(unavailable_books)}.")
+        return redirect("orders:cart")
+
+    # Reuse the UUID for retries of the same basket, including if RabbitMQ
+    # received the message but the publisher never got its confirmation.
+    attempt = request.session.get(CHECKOUT_ATTEMPT_KEY)
+    if not attempt or attempt["basket"] != cart.data:
+        attempt = {"basket": dict(cart.data), "uuid": str(new_correlation_id())}
+        request.session[CHECKOUT_ATTEMPT_KEY] = attempt
+
+    if request.method != "POST":
+        return render(request, "orders/checkout.html", {"items": items, "total": cart.total()})
+
+    with transaction.atomic():
+        order, created = Order.objects.get_or_create(
+            customer=request.user,
+            erp_order_uuid=UUID(attempt["uuid"]),
+            defaults={"shipping_address": profile.address},
+        )
+        if created:
             for item in items:
                 product = item["product"]
                 OrderItem.objects.create(
@@ -193,11 +199,27 @@ def checkout(request):
                     quantity=item["quantity"],
                 )
             order.recalculate_total()
-        cart.clear()
-        messages.success(request, f"Thank you! Your order was placed (ERP order #{erp_order.number}).")
-        return redirect("orders:detail", pk=order.pk)
 
-    return render(request, "orders/checkout.html", {"items": items, "total": cart.total()})
+    # A reply may arrive as soon as the broker accepts the message. The order
+    # and its lines must already be committed and visible to the listener.
+    if order.erp_order_id is None and order.status != Order.Status.FAILED:
+        try:
+            send_order_message(order)
+        except MessagingUnavailable:
+            messages.error(
+                request,
+                "We couldn't confirm that your order was sent. Your basket is still here. "
+                "Try placing the same order again to retry it.",
+            )
+            return redirect("orders:checkout")
+        except OrderMessageError:
+            messages.error(request, "This order couldn't be sent. Please check your basket and profile.")
+            return redirect("orders:cart")
+
+    cart.clear()
+    request.session.pop(CHECKOUT_ATTEMPT_KEY, None)
+    messages.success(request, "Order submitted. Check this page for the ERP response.")
+    return redirect("orders:detail", pk=order.pk)
 
 
 @login_required
