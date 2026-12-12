@@ -169,6 +169,8 @@ ERP_RETRY_DELAY = float(os.getenv("ERP_RETRY_DELAY", "0.5"))  # 0.5 s, 1 s, 2 s 
 # Lab 6 – messaging via RabbitMQ (local Docker setup from the Karavan lab: admin/admin)
 RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://admin:admin@localhost:5672/%2F")
 ORDER_RESPONSE_QUEUE = os.getenv("ORDER_RESPONSE_QUEUE", "shop-order-responses")
+ORDER_REQUEST_QUEUE = os.getenv("ORDER_REQUEST_QUEUE", "shop-orders")  # the shop sends new orders here (Nala)
+RABBITMQ_SEND_RETRIES = int(os.getenv("RABBITMQ_SEND_RETRIES", "3"))  # tries before the checkout gives up
 # New / changed ERP books are loaded automatically when the book list is opened, at most every N seconds
 # (products/catalog.py). 0 = off. Off in the tests, so no test calls the real ERP.
 ERP_CATALOG_SYNC_SECONDS = 0 if RUNNING_TESTS else int(os.getenv("ERP_CATALOG_SYNC_SECONDS", "60"))
