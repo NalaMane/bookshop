@@ -1,0 +1,441 @@
+# Lab 6 - error handling for the shop order route (owner: Fabjan Elezi)
+#
+# Used with one line in BOTH routes:   routeConfigurationId: shop-order-errors
+#   - shop-orders-to-erp (main route, Svenja)
+#   - enrich-order-route (my Content Enricher)
+# An error in a direct: sub-route without this line is taken by Camel's default
+# error handler there and never reaches these rules (tested).
+#
+# Rule: if the shop can get an answer, it gets one (FAILED or CONFIRMED).
+#       If not (message unreadable / no valid correlationId), the message goes to the dead letter queue.
+#
+#   what happened                               retry           result
+#   ------------------------------------------  --------------  -------------------------------------
+#   unreadable JSON, no valid correlationId     no              original message -> shop-orders-dlq
+#   unknown customer/product, stock, bad items  no              FAILED (message from enrich-order)
+#   ERP 409 (stock changed in the meantime)     no              FAILED "Not enough stock for <isbn>"
+#   ERP 502/503/504, ERP not reachable          3x (2s,4s,8s)   FAILED "ERP is not reachable ..."
+#   ERP 500 (also: order ID already exists)     no              check ERP, see below
+#   other ERP 4xx (e.g. 422)                    no              FAILED "ERP rejected the order ..."
+#   anything else                               no              FAILED (technical error)
+#
+# Idempotent answer: the ERP order ID is the correlationId. Before any FAILED answer,
+# direct:order-failed asks the ERP  GET Orders?$filter=ID eq <correlationId>.
+# If the order is there (second POST of the same order -> HTTP 500 duplicate key,
+# or a step after the POST failed), the shop gets CONFIRMED with the existing erpOrderId.
+#
+# Queues (create as durable in RabbitMQ before starting, the Kamelets do not create them):
+#   shop-orders, shop-order-responses, shop-orders-dlq
+#
+# Karavan note: in application.properties set camel.main.logLanguage=simple
+# (Karavan's default is groovy, then every log line with ${...} crashes).
+- route:
+    id: order-failed
+    description: Before answering FAILED, check if the ERP has the order after all
+    from:
+      id: order-failed-in
+      uri: direct
+      parameters:
+        name: order-failed
+      steps:
+        - log:
+            id: log-order-failed
+            message: "Order ${exchangeProperty.correlationId} failed: ${exchangeProperty.failMessage}"
+            loggingLevel: WARN
+        - choice:
+            id: check-answer-possible
+            when:
+              - id: no-correlation-id
+                expression:
+                  groovy:
+                    id: groovyca46
+                    expression: |-
+                      def id = exchange.getProperty('correlationId')
+                      !(id instanceof String && id ==~ /(?i)[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}/)
+                steps:
+                  - setHeader:
+                      id: dlq-reason-no-answer
+                      name: dlqReason
+                      expression:
+                        simple:
+                          id: simple005c
+                          expression: ${exchangeProperty.failMessage} (no valid correlationId)
+                  - to:
+                      id: no-answer-to-dlq
+                      uri: direct
+                      parameters:
+                        name: send-to-dlq
+                  - stop:
+                      id: stop-no-answer
+        - doTry:
+            id: try-find-existing-order
+            doCatch:
+              - id: order-check-failed
+                exception:
+                  - java.lang.Exception
+                steps:
+                  - log:
+                      id: log-order-check-failed
+                      message: "Could not check the ERP for order ${exchangeProperty.correlationId}: ${exception.message}"
+                      loggingLevel: WARN
+            steps:
+              - removeHeaders:
+                  id: clear-headers-before-order-check
+                  pattern: "*"
+              - setHeader:
+                  id: order-check-method
+                  name: CamelHttpMethod
+                  expression:
+                    constant:
+                      id: constante6bf
+                      expression: GET
+              - setHeader:
+                  id: order-check-query
+                  name: CamelHttpQuery
+                  expression:
+                    simple:
+                      id: simple7db0
+                      expression: $filter=ID%20eq%20${exchangeProperty.correlationId}&$select=ID,orderID
+              - setBody:
+                  id: empty-body-order-check
+                  expression:
+                    constant:
+                      id: constant858e
+                      expression: ""
+              - to:
+                  id: erp-find-order
+                  description: ERP OData - does this order exist already?
+                  uri: http://host.docker.internal:4004/odata/v4/simple-erp/Orders
+                  parameters:
+                    authMethod: Basic
+                    authUsername: "{{env:ERP_USER}}"
+                    authPassword: "{{env:ERP_PASSWORD}}"
+                    authenticationPreemptive: true
+              - convertBodyTo:
+                  id: order-check-to-string
+                  type: java.lang.String
+              - setProperty:
+                  id: remember-existing-order-id
+                  name: existingOrderId
+                  expression:
+                    groovy:
+                      id: groovy2fda
+                      expression: new groovy.json.JsonSlurper().parseText(body).value[0]?.orderID
+        - choice:
+            id: check-order-exists
+            when:
+              - id: order-exists
+                expression:
+                  simple:
+                    id: simple3005
+                    expression: ${exchangeProperty.existingOrderId} != null
+                steps:
+                  - log:
+                      id: log-already-created
+                      message: Order ${exchangeProperty.correlationId} already exists in the ERP (#${exchangeProperty.existingOrderId}) -> CONFIRMED
+                  - setBody:
+                      id: build-confirmed-answer
+                      expression:
+                        groovy:
+                          id: groovy8c83
+                          expression: |-
+                            groovy.json.JsonOutput.toJson([correlationId: exchange.getProperty('correlationId'), status: 'CONFIRMED',
+                              erpOrderId: exchange.getProperty('existingOrderId'), message: ''])
+            otherwise:
+              id: order-really-failed
+              steps:
+                - setBody:
+                    id: build-failed-answer
+                    expression:
+                      groovy:
+                        id: groovy7714
+                        expression: |-
+                          groovy.json.JsonOutput.toJson([correlationId: exchange.getProperty('correlationId'), status: 'FAILED',
+                            erpOrderId: null, message: exchange.getProperty('failMessage')])
+        - to:
+            id: failed-answer-to-shop
+            uri: direct
+            parameters:
+              name: send-order-response
+- route:
+    id: send-to-dlq
+    description: Dead letter queue for messages that cannot be answered
+    from:
+      id: dlq-in
+      uri: direct
+      parameters:
+        name: send-to-dlq
+      steps:
+        - removeHeaders:
+            id: clear-headers-keep-reason
+            pattern: "*"
+            excludePattern: dlqReason
+        - convertBodyTo:
+            id: dlq-body-to-string
+            type: java.lang.String
+        - log:
+            id: log-dlq
+            message: "To shop-orders-dlq (${header.dlqReason}): ${body}"
+            loggingLevel: ERROR
+        - to:
+            id: send-to-shop-orders-dlq
+            description: Send to RabbitMQ dead letter queue
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: shop-orders-dlq
+- routeConfiguration:
+    id: shop-order-errors
+    description: Retry, FAILED answer and dead letter queue for shop orders
+    onException:
+      - onException:
+          id: on-unreadable-message
+          description: No valid JSON or correlationId - dead letter queue
+          exception:
+            - com.fasterxml.jackson.core.JsonProcessingException
+            - java.lang.IllegalArgumentException
+          handled:
+            constant:
+              id: constant9866
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setHeader:
+                id: set-dlq-reason
+                name: dlqReason
+                expression:
+                  simple:
+                    id: simple8780
+                    expression: ${exception.message}
+            - to:
+                id: unreadable-to-dlq
+                uri: direct
+                parameters:
+                  name: send-to-dlq
+      - onException:
+          id: on-order-rejected
+          description: Unknown customer/product, not enough stock, invalid items - FAILED
+          exception:
+            - java.lang.IllegalStateException
+          handled:
+            constant:
+              id: constant9c76
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: fail-message-rejected
+                name: failMessage
+                expression:
+                  simple:
+                    id: simplea614
+                    expression: ${exception.message}
+            - to:
+                id: rejected-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-erp-stock-409
+          description: ERP says not enough stock - FAILED
+          exception:
+            - org.apache.camel.http.base.HttpOperationFailedException
+          onWhen:
+            id: onWhenc99c
+            expression:
+              simple:
+                id: simple090f
+                expression: ${exception.statusCode} == 409
+          handled:
+            constant:
+              id: constantacd9
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: erp-error-409
+                name: erpError
+                expression:
+                  simple:
+                    id: simple7f91
+                    expression: ${exception.responseBody}
+            - setProperty:
+                id: fail-message-stock
+                name: failMessage
+                expression:
+                  groovy:
+                    id: groovye1a9
+                    expression: |-
+                      def m = ((exchange.getProperty('erpError') ?: '') =~ /#([0-9A-Za-z-]+)/)
+                      m.find() ? 'Not enough stock for ' + m.group(1) : 'Not enough stock'
+            - to:
+                id: stock-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-erp-unavailable
+          description: ERP gateway/unavailable answer - retry, then FAILED
+          exception:
+            - org.apache.camel.http.base.HttpOperationFailedException
+          onWhen:
+            id: onWhendad0
+            expression:
+              simple:
+                id: simplea901
+                expression: ${exception.statusCode} in '502,503,504'
+          redeliveryPolicy:
+            id: redeliveryPolicy25fd
+            maximumRedeliveries: 3
+            redeliveryDelay: 2000
+            backOffMultiplier: 2
+            useExponentialBackOff: true
+            retryAttemptedLogLevel: WARN
+          handled:
+            constant:
+              id: constant2bd0
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: fail-message-unavailable
+                name: failMessage
+                expression:
+                  constant:
+                    id: constant0420
+                    expression: ERP is not reachable, please try again later
+            - to:
+                id: unavailable-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-erp-500
+          description: ERP 500 - often the order ID exists already, order-failed checks that
+          exception:
+            - org.apache.camel.http.base.HttpOperationFailedException
+          onWhen:
+            id: onWhen38cd
+            expression:
+              simple:
+                id: simpleb96a
+                expression: ${exception.statusCode} == 500
+          handled:
+            constant:
+              id: constant3a78
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: fail-message-500
+                name: failMessage
+                expression:
+                  constant:
+                    id: constant99c1
+                    expression: ERP error (HTTP 500)
+            - to:
+                id: erp-500-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-erp-rejected
+          description: Other ERP error answer (e.g. 422) - FAILED with the ERP text
+          exception:
+            - org.apache.camel.http.base.HttpOperationFailedException
+          handled:
+            constant:
+              id: constantc185
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: erp-error-other
+                name: erpError
+                expression:
+                  simple:
+                    id: simple9b77
+                    expression: ${exception.responseBody}
+            - setProperty:
+                id: erp-status-other
+                name: erpStatus
+                expression:
+                  simple:
+                    id: simple5641
+                    expression: ${exception.statusCode}
+            - setProperty:
+                id: fail-message-erp-rejected
+                name: failMessage
+                expression:
+                  groovy:
+                    id: groovy0fa6
+                    expression: |-
+                      def text = null
+                      try { text = new groovy.json.JsonSlurper().parseText(exchange.getProperty('erpError') ?: '{}')?.error?.message } catch (e) { }
+                      'ERP rejected the order (HTTP ' + exchange.getProperty('erpStatus') + (text ? ': ' + text : '') + ')'
+            - to:
+                id: erp-rejected-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-erp-not-reachable
+          description: ERP down or timeout - retry, then FAILED
+          exception:
+            - java.io.IOException
+          redeliveryPolicy:
+            id: redeliveryPolicy10f8
+            maximumRedeliveries: 3
+            redeliveryDelay: 2000
+            backOffMultiplier: 2
+            useExponentialBackOff: true
+            retryAttemptedLogLevel: WARN
+          handled:
+            constant:
+              id: constantfd90
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - setProperty:
+                id: fail-message-not-reachable
+                name: failMessage
+                expression:
+                  constant:
+                    id: constantf7e6
+                    expression: ERP is not reachable, please try again later
+            - to:
+                id: not-reachable-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed
+      - onException:
+          id: on-other-error
+          description: Anything else - FAILED (details only in the log)
+          exception:
+            - java.lang.Exception
+          handled:
+            constant:
+              id: constantc24d
+              expression: "true"
+          useOriginalMessage: true
+          steps:
+            - log:
+                id: log-other-error
+                message: "Unexpected error for order ${exchangeProperty.correlationId}: ${exception}"
+                loggingLevel: ERROR
+            - setProperty:
+                id: fail-message-other
+                name: failMessage
+                expression:
+                  constant:
+                    id: constant1a73
+                    expression: Order could not be processed (technical error)
+            - to:
+                id: other-to-order-failed
+                uri: direct
+                parameters:
+                  name: order-failed

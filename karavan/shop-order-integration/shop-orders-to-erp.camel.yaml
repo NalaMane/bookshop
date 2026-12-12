@@ -12,6 +12,7 @@
 - route:
     id: shop-orders-to-erp
     description: Create shop orders in the ERP
+    routeConfigurationId: shop-order-errors
     from:
       id: consume-shop-orders
       description: Consume order messages from RabbitMQ
@@ -96,7 +97,7 @@
         - to:
             id: create-erp-order
             description: ERP OData service - create order
-            uri: "{{erp.odata.url:http://host.docker.internal:4004/odata/v4/simple-erp}}/Orders"
+            uri: http://host.docker.internal:4004/odata/v4/simple-erp/Orders
             parameters:
               authMethod: Basic
               authUsername: "{{env:ERP_USER}}"

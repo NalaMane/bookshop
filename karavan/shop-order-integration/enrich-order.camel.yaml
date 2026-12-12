@@ -1,0 +1,226 @@
+# Lab 6 - Content Enricher (owner: Fabjan Elezi)
+#
+#   called by shop-orders-to-erp (Svenja):  to direct:enrich-order
+#
+#   In : the shop message   {"correlationId", "customerEmail", "items": [{"isbn", "quantity"}]}
+#   Out: the same JSON + "customerId" + per item "productId" and "price"
+#        (price stays as the ERP sends it, e.g. "12.99")
+#
+#   ERP lookups (OData, Basic auth, {{env:ERP_USER}} / {{env:ERP_PASSWORD}}):
+#     GET Customers?$filter=tolower(email) eq '<email>'          -> customerId
+#     GET Products?$filter=productID in ('<isbn1>','<isbn2>')    -> productId, price, stock (one call for all items)
+#
+# Errors: this route throws, the rules in order-error-handling.camel.yaml decide.
+#   IllegalArgumentException  no valid correlationId, nobody can match an answer -> dead letter queue
+#   IllegalStateException     unknown customer/product, not enough stock          -> FAILED answer
+#   IOException               ERP not reachable                                   -> retry, then FAILED
+#
+# Important: this route needs "routeConfigurationId: shop-order-errors" itself.
+# Without it, an error here is taken by Camel's default error handler of this
+# sub-route and the main route does not handle it again (tested: no answer, no DLQ).
+#
+# The ERP address is a plain URL on purpose: Karavan 4.22 cuts
+# "{{erp.odata.url:http://...}}" at the ":" and the route does not start.
+- route:
+    id: enrich-order-route
+    description: Add ERP customer and product IDs to the shop order
+    routeConfigurationId: shop-order-errors
+    from:
+      id: enrich-order-in
+      uri: direct
+      parameters:
+        name: enrich-order
+      steps:
+        - convertBodyTo:
+            id: enrich-body-to-string
+            type: java.lang.String
+        - unmarshal:
+            id: read-shop-order
+            json:
+              id: json7a45
+              library: Jackson
+        - setProperty:
+            id: remember-shop-order
+            name: shopOrder
+            expression:
+              simple:
+                id: simple1eb7
+                expression: ${body}
+        - choice:
+            id: check-correlation-id
+            when:
+              - id: correlation-id-missing
+                expression:
+                  groovy:
+                    id: groovydd06
+                    expression: |-
+                      def id = body instanceof Map ? body.correlationId : null
+                      !(id instanceof String && id ==~ /(?i)[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}/)
+                steps:
+                  - throwException:
+                      id: throw-no-correlation-id
+                      message: Order message has no valid correlationId (UUID)
+                      exceptionType: java.lang.IllegalArgumentException
+        - choice:
+            id: check-order-content
+            when:
+              - id: order-content-invalid
+                expression:
+                  groovy:
+                    id: groovy77d6
+                    expression: |-
+                      !(body.customerEmail instanceof String && body.customerEmail.trim()
+                        && body.items instanceof List && body.items
+                        && body.items.every { it instanceof Map && it.isbn && it.quantity instanceof Integer && it.quantity > 0 })
+                steps:
+                  - throwException:
+                      id: throw-invalid-order
+                      message: "Invalid order: customerEmail and items (isbn, quantity > 0) are required"
+                      exceptionType: java.lang.IllegalStateException
+        - removeHeaders:
+            id: clear-headers-before-customer-lookup
+            pattern: "*"
+        - setHeader:
+            id: customer-lookup-method
+            name: CamelHttpMethod
+            expression:
+              constant:
+                id: constant61dd
+                expression: GET
+        - setHeader:
+            id: customer-lookup-query
+            name: CamelHttpQuery
+            expression:
+              groovy:
+                id: groovy8fd2
+                expression: |-
+                  def email = exchange.getProperty('shopOrder').customerEmail.trim().toLowerCase().replace("'", "''")
+                  '$filter=tolower(email)%20eq%20' + "'" + java.net.URLEncoder.encode(email, 'UTF-8') + "'" + '&$select=ID,email'
+        - setBody:
+            id: empty-body-customer-lookup
+            expression:
+              constant:
+                id: constantf3e0
+                expression: ""
+        - to:
+            id: erp-find-customer
+            description: ERP OData - find customer by email
+            uri: http://host.docker.internal:4004/odata/v4/simple-erp/Customers
+            parameters:
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              authenticationPreemptive: true
+        - convertBodyTo:
+            id: customer-answer-to-string
+            type: java.lang.String
+        - setProperty:
+            id: remember-customer-id
+            name: customerId
+            expression:
+              groovy:
+                id: groovy7b65
+                expression: new groovy.json.JsonSlurper().parseText(body).value[0]?.ID
+        - choice:
+            id: check-customer-found
+            when:
+              - id: customer-not-found
+                expression:
+                  simple:
+                    id: simple3e22
+                    expression: ${exchangeProperty.customerId} == null
+                steps:
+                  - throwException:
+                      id: throw-unknown-customer
+                      message: Unknown customer ${exchangeProperty.shopOrder[customerEmail]}
+                      exceptionType: java.lang.IllegalStateException
+        - removeHeaders:
+            id: clear-headers-before-product-lookup
+            pattern: "*"
+        - setHeader:
+            id: product-lookup-method
+            name: CamelHttpMethod
+            expression:
+              constant:
+                id: constant10b8
+                expression: GET
+        - setHeader:
+            id: product-lookup-query
+            name: CamelHttpQuery
+            expression:
+              groovy:
+                id: groovy4c6e
+                expression: |-
+                  def isbns = exchange.getProperty('shopOrder').items.collect { it.isbn.toString().trim() }.unique()
+                  def list = isbns.collect { "'" + java.net.URLEncoder.encode(it.replace("'", "''"), 'UTF-8') + "'" }.join(',')
+                  '$filter=productID%20in%20(' + list + ')&$select=ID,productID,price,stock'
+        - setBody:
+            id: empty-body-product-lookup
+            expression:
+              constant:
+                id: constant5266
+                expression: ""
+        - to:
+            id: erp-find-products
+            description: ERP OData - find products by ISBN
+            uri: http://host.docker.internal:4004/odata/v4/simple-erp/Products
+            parameters:
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              authenticationPreemptive: true
+        - convertBodyTo:
+            id: product-answer-to-string
+            type: java.lang.String
+        - setProperty:
+            id: remember-products
+            name: products
+            expression:
+              groovy:
+                id: groovyf93e
+                expression: "new groovy.json.JsonSlurper().parseText(body).value.collectEntries { [(it.productID): it] }"
+        - setProperty:
+            id: find-order-problem
+            name: orderProblem
+            expression:
+              groovy:
+                id: groovye92b
+                expression: |-
+                  def products = exchange.getProperty('products')
+                  def wanted = [:]
+                  exchange.getProperty('shopOrder').items.each {
+                    def isbn = it.isbn.toString().trim()
+                    wanted[isbn] = (wanted[isbn] ?: 0) + it.quantity
+                  }
+                  def unknown = wanted.keySet().find { !products.containsKey(it) }
+                  def tooFew = wanted.find { isbn, qty -> products[isbn] && qty > (products[isbn].stock ?: 0) }
+                  unknown ? 'Unknown product ' + unknown : (tooFew ? 'Not enough stock for ' + tooFew.key : null)
+        - choice:
+            id: check-products
+            when:
+              - id: products-not-ok
+                expression:
+                  simple:
+                    id: simple077d
+                    expression: ${exchangeProperty.orderProblem} != null
+                steps:
+                  - throwException:
+                      id: throw-product-problem
+                      message: ${exchangeProperty.orderProblem}
+                      exceptionType: java.lang.IllegalStateException
+        - setBody:
+            id: build-enriched-order
+            expression:
+              groovy:
+                id: groovye186
+                expression: |-
+                  def order = exchange.getProperty('shopOrder')
+                  def products = exchange.getProperty('products')
+                  def items = order.items.collect { item ->
+                    def p = products[item.isbn.toString().trim()]
+                    item + [productId: p.ID, price: p.price]
+                  }
+                  groovy.json.JsonOutput.toJson(order + [customerId: exchange.getProperty('customerId'), items: items])
+        - log:
+            id: log-enriched-order
+            message: "Enriched order: ${body}"
